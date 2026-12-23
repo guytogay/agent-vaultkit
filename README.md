@@ -22,7 +22,7 @@ python3 -m pip install --no-index --find-links wheels cryptography
 python3 -m pip install "cryptography>=44"
 ```
 
-Windows 上把 `python3` 换成 `py -3`。macOS 已实测；Windows 轮子已备，未在真机验证。
+Windows 上用带 tkinter 的 Python（如 python.org 安装的 `py -3` / `C://Python314//python.exe`；WorkBuddy 内置 Python 可能没有 tkinter）。macOS 与 Windows（Python 3.14.7 / Tk 9.0）均已在真机实测弹窗与解密。
 
 ## 用法
 

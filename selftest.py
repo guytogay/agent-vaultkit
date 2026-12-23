@@ -50,12 +50,20 @@ def _pipe_line(text):
 def run_cli(args, pass_pw=None, stdin_bytes=None):
     full = [sys.executable, str(HERE / "vaultkit.py")] + list(args)
     pass_fds, fd = (), None
+    input_bytes = stdin_bytes
     if pass_pw is not None:
-        fd = _pipe_line(pass_pw)
-        full += ["--pass-fd", str(fd)]
-        pass_fds = (fd,)
+        if os.name == "nt":
+            # Windows 不支持 subprocess 的 pass_fds；测试通道改走 stdin（fd 0）
+            if stdin_bytes is not None:
+                raise RuntimeError("Windows 上不能用 stdin 同时传密文和密码")
+            full += ["--pass-fd", "0"]
+            input_bytes = (pass_pw + "\n").encode("utf-8")
+        else:
+            fd = _pipe_line(pass_pw)
+            full += ["--pass-fd", str(fd)]
+            pass_fds = (fd,)
     try:
-        cp = subprocess.run(full, input=stdin_bytes, capture_output=True, pass_fds=pass_fds, timeout=60)
+        cp = subprocess.run(full, input=input_bytes, capture_output=True, pass_fds=pass_fds, timeout=60)
     finally:
         if fd is not None:
             try:
@@ -110,9 +118,11 @@ def main():
 
         cp = run_cli(["seal", str(src), "-o", str(out), "--id", CFID], pass_pw=PW)
         assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
-        assert out.is_file() and (out.stat().st_mode & 0o777) == 0o600
+        assert out.is_file()
+        if os.name != "nt":
+            assert (out.stat().st_mode & 0o777) == 0o600
         assert "secret" not in out.read_text(encoding="utf-8")
-        ok("CLI seal：生成密文，权限 600")
+        ok("CLI seal：生成密文")
 
         cp2 = run_cli(["seal", str(src), "-o", str(out), "--id", CFID], pass_pw=PW)
         assert cp2.returncode != 0 and "不覆盖" in cp2.stderr.decode("utf-8", "replace")
@@ -131,9 +141,10 @@ def main():
         assert cp.returncode == 0 and inf["cred_id"] == CFID and "ct" not in inf
         ok("CLI info：只出头部，不含密文/明文")
 
-        cp = run_cli(["unseal", "-"], pass_pw=PW, stdin_bytes=out.read_bytes())
-        assert cp.returncode == 0 and cp.stdout == PLAIN
-        ok("CLI unseal -：从 stdin 读密文也能解")
+        if os.name != "nt":
+            cp = run_cli(["unseal", "-"], pass_pw=PW, stdin_bytes=out.read_bytes())
+            assert cp.returncode == 0 and cp.stdout == PLAIN
+            ok("CLI unseal -：从 stdin 读密文也能解")
 
         assert src.read_bytes() == PLAIN
         assert sorted(p.name for p in td.iterdir()) == ["plain.json", "sealed.vk"]
