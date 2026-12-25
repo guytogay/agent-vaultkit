@@ -1,105 +1,111 @@
 # VaultKit
 
-仓库：GitHub 搜索 `agent-vaultkit`（MIT，公开）
+VaultKit turns a credential record into a short block of ASCII text that you can keep wherever text lives — a note, a wiki page, a ticket, a config repo — and turns it back into plaintext on demand, behind a password dialog.
 
-双库（Obsidian / Anytype）通用的凭据密文小工具。一次性、无状态：没人输密码就不解密。
+It is a single stateless CLI: it never stores your password, keeps no cache, and runs no background service.
 
-## 做什么
+## Quick start
 
-- 把凭据明文加密成一段 ASCII 文本，贴进 Obsidian 笔记或 Anytype 页面都能存。
-- 用时运行一条命令，弹窗让本人输密码，明文写到标准输出。
-- 不保存密码、不驻留、不装 Obsidian/Anytype 插件。
+Requires Python 3.10+ and the `cryptography` package (see [Install](#install)).
 
-## 安装
+```console
+$ cat cred.json
+{
+  "cred_id": "CRED-EXAMPLE-01",
+  "system": "example-service",
+  "kind": "password",
+  "username": "alice",
+  "secret": "correct horse battery staple",
+  "url": "https://example.com",
+  "scope": "read-only API access",
+  "updated": "2026-01-01T00:00:00+00:00"
+}
 
-要求 Python 3.10+ 和开源库 `cryptography`。macOS 的密码框用系统自带 osascript，不需要 tkinter；Windows 用 tkinter（python.org 安装包自带）。
+# Encrypt: prompts for a password twice, writes the ciphertext file (never overwrites)
+$ python3 vaultkit.py seal cred.json -o CRED-EXAMPLE-01.vk --id CRED-EXAMPLE-01
+
+# Decrypt: prompts once, prints the JSON record to stdout
+$ python3 vaultkit.py unseal CRED-EXAMPLE-01.vk
+
+# Inspect the header without decrypting (no password needed)
+$ python3 vaultkit.py info CRED-EXAMPLE-01.vk
+```
+
+`seal` does not delete the plaintext source file; delete it yourself once you have verified the ciphertext.
+
+## What it is — and is not
+
+- **Is:** a tiny ciphertext format (plain ASCII text) plus a CLI to encrypt and decrypt one credential record at a time.
+- **Is not:** a password manager. There is no browser integration, no sync, no team sharing, no password recovery, and no background process.
+- The ciphertext is a single text block, so it can be stored in any system that preserves text (version control, wikis, issue trackers, note apps). Keep backups of the ciphertext; losing it loses the credential.
+
+## Install
+
+Python 3.10+ and `cryptography>=44` are required.
 
 ```bash
-# 离线：用仓库自带轮子（macOS arm64、Windows amd64）
+# Offline (wheels for macOS arm64 and Windows amd64 are in this repository)
 python3 -m pip install --no-index --find-links wheels cryptography
 
-# 联网
+# Or from PyPI
 python3 -m pip install "cryptography>=44"
 ```
 
-Windows 上用带 tkinter 的 Python（如 python.org 安装的 `py -3`，例如 `C:\Python314\python.exe`；某些宿主自带的 Python 可能没有 tkinter）。macOS 与 Windows（Python 3.14.7 / Tk 9.0）均已在真机实测弹窗与解密。
+Windows needs a Python build that includes tkinter (the python.org installer does, e.g. `C:\Python311\python.exe` or the `py` launcher). macOS uses the built-in `osascript` dialog and does not need tkinter. Linux uses tkinter.
 
-## 用法
+## Usage
 
-```bash
-# 加密：弹窗设密码两次，生成密文文件（权限 600，不覆盖已有文件）
-python3 vaultkit.py seal cred.json -o CRED-KINGDEE-01.vk --id CRED-KINGDEE-01
-
-# 解密：弹窗输一次密码，明文写到 stdout
-python3 vaultkit.py unseal CRED-KINGDEE-01.vk
-
-# 从 stdin 读密文（例如从 Anytype 页面复制的代码块）
-python3 vaultkit.py unseal -
-
-# 只看头部（不输密码、不解密）
-python3 vaultkit.py info CRED-KINGDEE-01.vk
-
+```text
+python3 vaultkit.py seal   <plaintext-file> -o <ciphertext-file> --id <CRED-ID>
+python3 vaultkit.py unseal <ciphertext-file | ->
+python3 vaultkit.py info   <ciphertext-file | ->
 python3 vaultkit.py version
 ```
 
-退出码：0 成功；1 用法或格式错误；2 密码不对或密文被改动；130 取消。
-`seal` 不删明文源文件；`unseal` 不写文件、不改密文。
+- `seal` prompts for a password twice, derives a key with scrypt, and writes an ASCII ciphertext file (mode 600). It refuses to overwrite an existing file.
+- `unseal` prompts for the password, decrypts, and writes the plaintext record to stdout. Use `-` to read the ciphertext from stdin.
+- `info` prints the non-secret envelope header (credential id, KDF parameters, created time).
+- The `--id` given to `seal` is bound to the ciphertext as authenticated data: decrypting with a different id or a modified envelope fails.
 
-## 双库怎么放
+Exit codes: `0` success, `1` usage/format error, `2` wrong password or modified ciphertext, `130` cancelled by the user.
 
-- Obsidian：`80 私密/凭据/加密/<CRED-ID>.vk`，或笔记里的代码块。
-- Anytype：一页一个凭据，密文放代码块里。
-- 两库保存同一段密文；轮换时一起换。
-- 句柄表的「值在哪」写两处位置，并注明 VaultKit 密文。
+### Password input
 
-## 密文里的建议 JSON
+The password is read only from the dialog (macOS `osascript`, elsewhere tkinter). There is no `--password` flag, and no password is written to disk or logs. `--pass-fd` exists only for automated tests and integration; it is hidden from `--help`.
 
-```json
-{
-  "cred_id": "CRED-KINGDEE-01",
-  "system": "金蝶云星空",
-  "kind": "password",
-  "username": "…",
-  "secret": "…",
-  "url": "https://…",
-  "scope": "用途",
-  "updated": "2026-12-23T03:00:00+08:00"
-}
-```
+## Ciphertext format
 
-## 密文形态
-
-```
+```text
 -----BEGIN VAULTKIT MESSAGE-----
-<Base64，每行 64 字符>
+<base64, 64 characters per line>
 -----END VAULTKIT MESSAGE-----
 ```
 
-整段放进 Markdown 代码块、普通笔记、Anytype 代码块都能被 `unseal` 识别。
+The base64 payload is a JSON envelope: format version, `cred_id`, creation time, KDF name and parameters (scrypt N=32768, r=8, p=1, random 16-byte salt), cipher name (AES-256-GCM), nonce, and ciphertext. The ciphertext can be pasted into any Markdown code block or plain-text file; `unseal` accepts the surrounding BEGIN/END markers.
 
-## 设计
+## Design
 
-- scrypt（N=32768, r=8, p=1）派生 256 位密钥；每条密文随机 16 字节盐。
-- AES-256-GCM；AAD 为 `vaultkit:v1:<cred_id>`，改编号就解不开。
-- 密码只从系统弹窗（macOS osascript；其它系统 Tk）或测试用 `--pass-fd` 读；不接受 `--password` 参数，不写盘、不进日志。
-- 无配置、无缓存、无临时文件；上限 2 MiB。
+- Key derivation: scrypt (N=32768, r=8, p=1) → 256-bit key; fresh 16-byte salt per message.
+- Encryption: AES-256-GCM; additional authenticated data is `vaultkit:v1:<cred_id>`, binding the record to its id.
+- No configuration, no cache, no temporary files; input capped at 2 MiB.
+- Scope is deliberately small: one record per ciphertext, one password per record.
 
-## 安全边界
+## Security model and limitations
 
-1. 前提是 Agent 诚实、工具是原版。存心的 Agent 可以伪造弹窗或先改脚本再运行，把密码收走。缓解：只用仓库或双库记了 SHA-256 的原版；运行前核对哈希；核对弹窗里的 `cred_id`。
-2. Touch ID / Windows Hello 属 v2，每台设备单独配对。
-3. 弹窗要求有图形登录会话；无头机器或云端 Agent 弹不出窗口，需要在本机执行 `unseal`。
-4. 忘记密码无法找回，请自行存进密码管理器。
-5. `--pass-fd` 仅用于自测与集成，日常别用。
+- **Trust boundary:** the person at the keyboard and the machine are trusted. A hostile process running as the same user can replace the script or forge a dialog; running the original code and checking the dialog prompt (it shows the `cred_id`) is the mitigation. Compare `SHA256SUMS` if you obtained the code from an untrusted channel.
+- **No hardware-backed unlock yet:** Touch ID / Windows Hello are not implemented in 1.x.
+- **GUI session required:** a headless machine or CI runner cannot show the dialog; run `unseal` on a machine with a desktop session.
+- **No recovery:** if the password is lost, the ciphertext cannot be recovered.
+- **Not a vault:** VaultKit does not manage storage or rotation for you. A simple practice is one ciphertext per credential id and one shared strong password stored in your own password manager.
 
-## 自测
+## Testing
 
 ```bash
 python3 selftest.py
 ```
 
-## 版本
+The self-test covers round-trip encryption/decryption, wrong-password rejection, tamper detection, id binding, code-block inputs and CLI behaviour.
 
-- v1.0.0：口令弹窗加密文信封，双库通用。
-- 后续：`unseal --exec` 直接注入命令；Touch ID / Windows Hello 绑定。
-- 许可：MIT。
+## License
+
+MIT — see [LICENSE](LICENSE).
