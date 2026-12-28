@@ -257,6 +257,26 @@ def main():
         finally:
             vk.gui_new_password, vk._tk_ask = orig_new, orig_ask
 
+    print("== macOS dialog cancel semantics (regression: macOS 27 may return 'Cancel' button without -128) ==")
+    assert "button returned" in vk._OSA_ASK_HIDDEN and "button returned" in vk._OSA_ASK_VISIBLE
+    ok("dialog scripts inspect 'button returned' as well as the legacy -128 error")
+
+    class _CP:
+        def __init__(self, out):
+            self.returncode, self.stdout, self.stderr = 0, out, ""
+
+    orig_sub = vk.subprocess.run
+    try:
+        vk.subprocess.run = lambda *a, **k: _CP("__VAULTKIT_CANCEL__\n")
+        assert vk._osascript_ask("t", "p", True) is None
+        vk.subprocess.run = lambda *a, **k: _CP("\n")
+        assert vk._osascript_ask("t", "p", True) == ""
+        vk.subprocess.run = lambda *a, **k: _CP("typed-value\n")
+        assert vk._osascript_ask("t", "p", True) == "typed-value"
+    finally:
+        vk.subprocess.run = orig_sub
+    ok("osascript wrapper: cancel sentinel -> None, empty OK -> '', typed value preserved")
+
     print(f"\nAll passed: {len(PASSED)} checks")
     return 0
 

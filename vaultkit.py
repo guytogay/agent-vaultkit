@@ -41,7 +41,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 ARMOR_BEGIN = "-----BEGIN VAULTKIT MESSAGE-----"
 ARMOR_END = "-----END VAULTKIT MESSAGE-----"
 MAX_INPUT = 2 * 1024 * 1024  # 2 MiB
@@ -197,16 +197,20 @@ def envelope_info(env: dict) -> dict:
 
 # ── Password input (dialog only; never a CLI flag) ─────────────────────
 
+# NOTE: a Cancel click is reported two ways depending on the macOS AppleScript
+# runtime: older builds raise error -128, some builds return normally with
+# `button returned` = "Cancel" and empty text. Treat BOTH as cancelled.
 _OSA_ASK_HIDDEN = """
 on run argv
   set t to item 1 of argv
   set p to item 2 of argv
   try
-  set r to display dialog p with title t default answer "" with hidden answer buttons {"Cancel", "OK"} default button "OK" with icon caution
-    return text returned of r
+    set r to display dialog p with title t default answer "" with hidden answer buttons {"Cancel", "OK"} default button "OK" with icon caution
   on error number -128
     return "__VAULTKIT_CANCEL__"
   end try
+  if (button returned of r) is "Cancel" then return "__VAULTKIT_CANCEL__"
+  return text returned of r
 end run
 """
 
@@ -215,11 +219,12 @@ on run argv
   set t to item 1 of argv
   set p to item 2 of argv
   try
-  set r to display dialog p with title t default answer "" buttons {"Cancel", "OK"} default button "OK" with icon caution
-    return text returned of r
+    set r to display dialog p with title t default answer "" buttons {"Cancel", "OK"} default button "OK" with icon caution
   on error number -128
     return "__VAULTKIT_CANCEL__"
   end try
+  if (button returned of r) is "Cancel" then return "__VAULTKIT_CANCEL__"
+  return text returned of r
 end run
 """
 
