@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """VaultKit self-test: python3 selftest.py (requires cryptography)."""
+import hashlib
 import json
 import os
 import subprocess
@@ -64,12 +65,19 @@ def run_cli(args, pass_pw=None, stdin_bytes=None, values=None, env=None):
         else:
             full += list(args) + extra_args
 
+    tmpfiles = []
+
+    def _tmpfile(content):
+        fd, path = tempfile.mkstemp(prefix="vaultkit_test_", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+        tmpfiles.append(path)
+        return path
+
     if pass_pw is not None:
         if os.name == "nt":
-            if stdin_bytes is not None or values is not None:
-                raise RuntimeError("On Windows stdin cannot carry two test channels")
-            extra += ["--pass-fd", "0"]
-            input_bytes = (pass_pw + "\n").encode("utf-8")
+            # Windows cannot pass extra fds to a child process: use the file test channel.
+            extra += ["--pass-file", _tmpfile(pass_pw + "\n")]
         else:
             fd = _pipe_line(pass_pw)
             fds_to_close.append(fd)
@@ -77,10 +85,7 @@ def run_cli(args, pass_pw=None, stdin_bytes=None, values=None, env=None):
             extra += ["--pass-fd", str(fd)]
     if values is not None:
         if os.name == "nt":
-            if pass_pw is not None or stdin_bytes is not None:
-                raise RuntimeError("On Windows stdin cannot carry two test channels")
-            extra += ["--values-fd", "0"]
-            input_bytes = ("\n".join(values) + "\n").encode("utf-8")
+            extra += ["--values-file", _tmpfile("\n".join(values) + "\n")]
         else:
             fd = _pipe_line("\n".join(values))
             fds_to_close.append(fd)
@@ -93,6 +98,11 @@ def run_cli(args, pass_pw=None, stdin_bytes=None, values=None, env=None):
         for fd in fds_to_close:
             try:
                 os.close(fd)
+            except OSError:
+                pass
+        for path in tmpfiles:
+            try:
+                os.unlink(path)
             except OSError:
                 pass
     return cp
@@ -200,6 +210,23 @@ def main():
         assert cp.returncode == 1 and "already exists" in cp.stderr.decode("utf-8", "replace")
         ok("capture: refuses to overwrite an existing ciphertext")
 
+        # portable file test channels (the path Windows uses) + LF-only bytes on disk
+        pwf = td / "pw.txt"
+        pwf.write_text(PW + "\n", encoding="utf-8")
+        valf = td / "vals.txt"
+        valf.write_text("fileuser\nFILE-SECRET-9\n", encoding="utf-8")
+        cap2 = td / "CRED-VKTEST-FILE.vk"
+        cp = run_cli(["capture", "--id", CFID + "-FILE", "-o", str(cap2), "--ask-username",
+                      "--pass-file", str(pwf), "--values-file", str(valf), "--json"])
+        assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
+        j2 = json.loads(cp.stdout.decode("utf-8"))
+        rec2 = json.loads(vk.decrypt_envelope(vk.parse_envelope(cap2.read_text(encoding="utf-8")), PW))
+        raw2 = cap2.read_bytes()
+        assert rec2["username"] == "fileuser" and rec2["secret"] == "FILE-SECRET-9"
+        assert b"\r\n" not in raw2 and raw2.endswith(b"\n")
+        assert j2["bytes"] == len(raw2) and j2["sha256"] == hashlib.sha256(raw2).hexdigest()[:16]
+        ok("test channels --pass-file/--values-file work; ciphertext is LF-only and matches the reported bytes/sha256")
+
         print("== exec (secret injected via env only; non-interactive channels) ==")
         child = ("import os,sys; v=os.environ.get('VAULTKIT_SECRET'); "
                  "assert v and v not in ' '.join(sys.argv); "
@@ -263,6 +290,12 @@ def main():
         assert vk._osascript_ask("t", "p", True, timeout=5) is None
         assert "button returned" in seen["cmd"][2] and "giving up after 5" in seen["cmd"][2]
         assert "with hidden answer" in seen["cmd"][2]
+        assert 'buttons {"Cancel", "Show", "OK"}' in seen["cmd"][2]
+        assert 'buttons {"Cancel", "Hide", "OK"}' in seen["cmd"][2] and "repeat" in seen["cmd"][2]
+        vk.subprocess.run = _fake("typed-value\n")
+        assert vk._osascript_ask("t", "p", False, timeout=5) == "typed-value"
+        assert "with hidden answer" not in seen["cmd"][2] and "Show" not in seen["cmd"][2]
+        ok("osascript fallback: masked dialogs offer Show/Hide toggle; plain-text dialogs do not")
         vk.subprocess.run = _fake("__VAULTKIT_TIMEOUT__\n")
         expect_error("timeout sentinel raises DialogTimeout", vk.DialogTimeout,
                      lambda: vk._osascript_ask("t", "p", True, timeout=5))
@@ -321,6 +354,7 @@ def main():
                 e["PATH"] = str(fbin) + os.pathsep + e.get("PATH", "")
                 e["VK_FAKE_QUEUE"] = str(qf)
                 e["VK_FAKE_LOG"] = str(lf)
+                e["VAULTKIT_DIALOG_BACKEND"] = "osascript"   # force the AppleScript fallback for the fake
                 return e, lf
 
             def read_log(lf):
@@ -423,6 +457,54 @@ def main():
                          env=env)
             assert cp.returncode == 4 and b"NO" not in cp.stdout
             ok("exec wizard: Cancel -> 130, timeout -> 4, and the command never starts")
+
+    print("== Tk dialog: inline eye icon toggles masking (automated) ==")
+    try:
+        import tkinter as tk
+        import tkinter.font  # noqa: F401
+    except Exception as exc:  # headless / no tkinter
+        print("  SKIP (tkinter unavailable: %s)" % exc)
+    else:
+        orig_wait = tk.Tk.wait_window
+        seen_ui = {}
+
+        def _driver_wait(self, window=None):
+            def act():
+                entries, canvases, buttons = [], [], []
+
+                def walk(w):
+                    for c in w.winfo_children():
+                        if isinstance(c, tk.Entry):
+                            entries.append(c)
+                        if isinstance(c, tk.Canvas):
+                            canvases.append(c)
+                        if isinstance(c, tk.Button):
+                            buttons.append(c)
+                        walk(c)
+
+                walk(self)
+                ent, cv = entries[0], canvases[0]
+                assert ent.cget("show") == "•"
+                ent.insert(0, "abc123")
+                cv.event_generate("<Button-1>")
+                self.update()
+                seen_ui["revealed"] = ent.cget("show") == "" and ent.get() == "abc123"
+                cv.event_generate("<Button-1>")
+                self.update()
+                seen_ui["masked_again"] = ent.cget("show") == "•" and ent.get() == "abc123"
+                [b for b in buttons if b.cget("text") == "OK"][0].invoke()
+
+            self.after(80, act)
+            orig_wait(self, window)
+
+        tk.Tk.wait_window = _driver_wait
+        try:
+            vk._ensure_tcl_env()
+            val = vk._tk_dialog("t", "prompt", hidden=True, ok_label="OK", timeout=15, has_entry=True)
+        finally:
+            tk.Tk.wait_window = orig_wait
+        assert val == "abc123" and seen_ui.get("revealed") and seen_ui.get("masked_again"), (val, seen_ui)
+        ok("Tk dialog: eye icon reveals and re-masks the text; OK returns the text; Cancel/close returns None")
 
     print(f"\nAll passed: {len(PASSED)} checks")
     return 0

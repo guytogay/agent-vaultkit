@@ -32,6 +32,9 @@ Notes:
   - The password is read only from a dialog (macOS native dialog; Tk elsewhere) or
     from --pass-fd for tests. There is no --password flag; nothing is logged.
   - --timeout N  : seconds before a dialog gives up (default 300, 0 = no timeout).
+  - Secret fields are masked, with a small eye icon at the right of the field (Tk dialog)
+    that reveals the text and turns into a slashed eye to hide it again; non-secret fields
+    (username, metadata) are shown in plain text.
   - --requester X: shown at the top of every dialog ("Requested by: X").
   - KDF: scrypt(N=32768,r=8,p=1) -> AES-256-GCM; AAD binds cred_id (changing the id breaks decryption).
   - unseal writes plaintext to stdout only; it does not touch the source or create temp files.
@@ -53,7 +56,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 ARMOR_BEGIN = "-----BEGIN VAULTKIT MESSAGE-----"
 ARMOR_END = "-----END VAULTKIT MESSAGE-----"
 MAX_INPUT = 2 * 1024 * 1024  # 2 MiB
@@ -259,25 +262,64 @@ def _osa_run(script: str, *args) -> str:
 
 
 def _osascript_ask(title: str, prompt: str, hidden: bool = False, timeout: int = 0):
-    script = (
-        "on run argv\n"
-        "  set t to item 1 of argv\n"
-        "  set p to item 2 of argv\n"
-        "  try\n"
-        '    set r to display dialog p with title t default answer ""'
-        + (" with hidden answer" if hidden else "")
-        + _giving_up(timeout)
-        + ' buttons {"Cancel", "OK"} default button "OK" with icon caution\n'
-        "  on error number -128\n"
-        f'    return "{SENTINEL_CANCEL}"\n'
-        "  end try\n"
-        "  try\n"
-        f'    if (gave up of r) is true then return "{SENTINEL_TIMEOUT}"\n'
-        "  end try\n"
-        f'  if (button returned of r) is "Cancel" then return "{SENTINEL_CANCEL}"\n'
-        "  return text returned of r\n"
-        "end run"
-    )
+    giving = _giving_up(timeout)
+    if not hidden:
+        # Non-secret fields (usernames, metadata) are shown in plain text.
+        script = (
+            "on run argv\n"
+            "  set t to item 1 of argv\n"
+            "  set p to item 2 of argv\n"
+            "  try\n"
+            '    set r to display dialog p with title t default answer ""' + giving +
+            ' buttons {"Cancel", "OK"} default button "OK" with icon caution\n'
+            "  on error number -128\n"
+            f'    return "{SENTINEL_CANCEL}"\n'
+            "  end try\n"
+            "  try\n"
+            f'    if (gave up of r) is true then return "{SENTINEL_TIMEOUT}"\n'
+            "  end try\n"
+            f'  if (button returned of r) is "Cancel" then return "{SENTINEL_CANCEL}"\n'
+            "  return text returned of r\n"
+            "end run"
+        )
+    else:
+        # Secret fields are masked, with Show / Hide buttons that re-open the
+        # same dialog with the typed text revealed (so the human can check for
+        # typos). The text never leaves this osascript process, so it is never
+        # in argv/env/files. Timeout restarts after a Show/Hide toggle.
+        script = (
+            "on run argv\n"
+            "  set t to item 1 of argv\n"
+            "  set p to item 2 of argv\n"
+            "  set isHidden to true\n"
+            '  set txt to ""\n'
+            "  repeat\n"
+            "    try\n"
+            "      if isHidden then\n"
+            '        set r to display dialog p with title t default answer txt with hidden answer' + giving +
+            ' buttons {"Cancel", "Show", "OK"} default button "OK" with icon caution\n'
+            "      else\n"
+            '        set r to display dialog p with title t default answer txt' + giving +
+            ' buttons {"Cancel", "Hide", "OK"} default button "OK" with icon caution\n'
+            "      end if\n"
+            "    on error number -128\n"
+            f'      return "{SENTINEL_CANCEL}"\n'
+            "    end try\n"
+            "    try\n"
+            f'      if (gave up of r) is true then return "{SENTINEL_TIMEOUT}"\n'
+            "    end try\n"
+            "    set b to button returned of r\n"
+            "    set txt to text returned of r\n"
+            f'    if b is "Cancel" then return "{SENTINEL_CANCEL}"\n'
+            '    if b is "OK" then return txt\n'
+            '    if b is "Show" then\n'
+            "      set isHidden to false\n"
+            '    else if b is "Hide" then\n'
+            "      set isHidden to true\n"
+            "    end if\n"
+            "  end repeat\n"
+            "end run"
+        )
     out = _osa_run(script, title, prompt)
     if out == SENTINEL_CANCEL:
         return None
@@ -313,57 +355,161 @@ def _osascript_confirm(title: str, prompt: str, ok_label: str = "Save", timeout:
     return out == ok_label
 
 
+class _TkUnavailable(VaultKitError):
+    """tkinter cannot be used here (module missing, no Tcl library, no display)."""
+
+
+def _ensure_tcl_env():
+    """A venv can hide the base interpreter's Tcl/Tk library dirs; point Tcl at them."""
+    if os.environ.get("TCL_LIBRARY"):
+        return
+    base = getattr(sys, "base_prefix", sys.prefix)
+    for ver in ("9.0", "8.6"):
+        tcl = os.path.join(base, "lib", "tcl" + ver)
+        if os.path.isfile(os.path.join(tcl, "init.tcl")):
+            os.environ["TCL_LIBRARY"] = tcl
+            tkd = os.path.join(base, "lib", "tk" + ver)
+            if os.path.isdir(tkd):
+                os.environ.setdefault("TK_LIBRARY", tkd)
+            return
+
+
+def _draw_eye(canvas, masked: bool, color: str = "#6e6e73"):
+    """Line-drawn 24x24 eye icon: open eye when masked, eye with a slash when revealed."""
+    canvas.delete("all")
+    canvas.create_arc(2, 5, 22, 19, start=25, extent=130, style="arc", outline=color, width=1.5)
+    canvas.create_arc(2, 5, 22, 19, start=205, extent=130, style="arc", outline=color, width=1.5)
+    canvas.create_oval(9.3, 8.6, 14.7, 14.0, outline=color, width=1.5)
+    if not masked:
+        canvas.create_line(4, 19, 20, 5, fill=color, width=1.6)
+
+
 def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "OK",
                timeout: int = 0, has_entry: bool = True):
-    """Custom Tk dialog (used outside macOS). Returns entered text / True on OK, None on cancel."""
+    """Tk dialog: text field with an inline eye icon (click to show/hide), Cancel / OK buttons.
+
+    Returns the typed text (or True for a message box) on OK, None on cancel;
+    raises DialogTimeout on timeout and _TkUnavailable when Tk cannot be used.
+    """
+    _ensure_tcl_env()
     try:
         import tkinter as tk
+        import tkinter.font as tkfont
     except Exception as exc:
-        raise VaultKitError(f"no usable GUI (tkinter): {exc}") from exc
-    root = tk.Tk()
+        raise _TkUnavailable(f"no usable GUI (tkinter): {exc}") from exc
     try:
-        root.withdraw()
+        root = tk.Tk()
+    except Exception as exc:
+        raise _TkUnavailable(f"cannot open a Tk window: {exc}") from exc
+    bg, fg, border, focus = "#ffffff", "#1d1d1f", "#c7c7cc", "#0a84ff"
+    try:
+        root.title(title)
+        root.configure(bg=bg)
+        root.resizable(False, False)
         try:
             root.attributes("-topmost", True)
         except Exception:
             pass
-        top = tk.Toplevel(root)
-        top.title(title)
-        try:
-            top.attributes("-topmost", True)
-        except Exception:
-            pass
-        tk.Label(top, text=prompt, justify="left", wraplength=560).pack(padx=12, pady=(12, 6))
-        ent = None
-        if has_entry:
-            ent = tk.Entry(top, show="*" if hidden else "", width=46)
-            ent.pack(padx=12, pady=6)
-            ent.focus_set()
-        state = {"value": None, "timed_out": False}
+
+        def _font(size):
+            f = tkfont.nametofont("TkDefaultFont").copy()
+            f.configure(size=size)
+            return f
+
+        state = {"value": None, "closed": False, "timed_out": False}
+        timer = {"id": None}
 
         def _ok(event=None):
+            if state["closed"]:
+                return
             state["value"] = ent.get() if ent is not None else True
-            top.destroy()
+            state["closed"] = True
+            if timer["id"] is not None:
+                try:
+                    root.after_cancel(timer["id"])
+                except Exception:
+                    pass
+            root.destroy()
 
         def _cancel(event=None):
-            state["value"] = None
-            top.destroy()
+            if state["closed"]:
+                return
+            state["closed"] = True
+            if timer["id"] is not None:
+                try:
+                    root.after_cancel(timer["id"])
+                except Exception:
+                    pass
+            root.destroy()
 
         def _on_timeout():
-            if not state["value"] and top.winfo_exists():
-                state["timed_out"] = True
-                top.destroy()
+            if state["closed"]:
+                return
+            state["timed_out"] = True
+            state["closed"] = True
+            root.destroy()
 
-        bar = tk.Frame(top)
-        bar.pack(padx=12, pady=(4, 12))
-        tk.Button(bar, text="Cancel", command=_cancel).pack(side="left", padx=4)
-        tk.Button(bar, text=ok_label, command=_ok).pack(side="left", padx=4)
-        top.bind("<Return>", _ok)
-        top.bind("<Escape>", _cancel)
+        body = tk.Frame(root, bg=bg, padx=20, pady=16)
+        body.pack(fill="both", expand=True)
+        tk.Label(body, text=prompt, justify="left", anchor="w", bg=bg, fg=fg,
+                 wraplength=450, font=_font(13)).pack(fill="x")
+
+        ent = None
+        if has_entry:
+            box = tk.Frame(body, bg="#ffffff", highlightthickness=1,
+                           highlightbackground=border, highlightcolor=focus)
+            box.pack(fill="x", pady=(14, 4))
+            ent = tk.Entry(box, bd=0, highlightthickness=0, relief="flat", bg="#ffffff",
+                           fg=fg, insertbackground=fg, font=_font(15),
+                           show="•" if hidden else "")
+            ent.pack(side="left", fill="x", expand=True, ipady=8, padx=(10, 0))
+            if hidden:
+                eye = tk.Canvas(box, width=24, height=24, bg="#ffffff", highlightthickness=0,
+                                cursor="hand2")
+                eye.pack(side="right", padx=(2, 9), pady=6, anchor="center")
+
+                def _toggle(event=None):
+                    now_masked = bool(ent.cget("show"))
+                    ent.config(show="" if now_masked else "•")
+                    _draw_eye(eye, masked=not now_masked)
+                    ent.focus_set()
+
+                eye.bind("<Button-1>", _toggle)
+                _draw_eye(eye, masked=True)
+
+            def _focus_in(event=None):
+                box.config(highlightbackground=focus)
+
+            def _focus_out(event=None):
+                box.config(highlightbackground=border)
+
+            ent.bind("<FocusIn>", _focus_in)
+            ent.bind("<FocusOut>", _focus_out)
+
+        bar = tk.Frame(body, bg=bg)
+        bar.pack(fill="x", pady=(12, 0))
+        tk.Button(bar, text=ok_label, width=9, font=_font(13), command=_ok).pack(side="right")
+        tk.Button(bar, text="Cancel", width=9, font=_font(13), command=_cancel).pack(
+            side="right", padx=(0, 10))
+
+        root.bind("<Return>", _ok)
+        root.bind("<Escape>", _cancel)
+        root.protocol("WM_DELETE_WINDOW", _cancel)
         if timeout:
-            top.after(int(timeout) * 1000, _on_timeout)
-        top.grab_set()
-        root.wait_window(top)
+            timer["id"] = root.after(int(timeout) * 1000, _on_timeout)
+
+        root.update_idletasks()
+        w = 500
+        h = max(root.winfo_reqheight(), 140)
+        x = max(0, (root.winfo_screenwidth() - w) // 2)
+        y = max(0, (root.winfo_screenheight() - h) // 3)
+        root.geometry(f"{w}x{h}+{x}+{y}")
+        root.lift()
+        root.focus_force()
+        if ent is not None:
+            ent.focus_set()
+        root.grab_set()
+        root.wait_window(root)
         if state["timed_out"]:
             raise DialogTimeout(timeout)
         return state["value"]
@@ -374,18 +520,36 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
             pass
 
 
+def _dialog_backend() -> str:
+    return (os.environ.get("VAULTKIT_DIALOG_BACKEND") or "").strip().lower()
+
+
 def dialog_ask(title: str, prompt: str, hidden: bool = False, timeout: int = 0):
-    """One text field. Returns the typed string, or None if the human cancelled."""
-    if sys.platform == "darwin":
+    """One text field. Returns the typed string, or None if the human cancelled.
+
+    macOS: a small Tk window with an inline eye icon when tkinter is usable,
+    otherwise the built-in AppleScript dialog (text Show/Hide buttons).
+    """
+    if sys.platform == "darwin" and _dialog_backend() == "osascript":
         return _osascript_ask(title, prompt, hidden=hidden, timeout=timeout)
-    return _tk_dialog(title, prompt, hidden=hidden, ok_label="OK", timeout=timeout, has_entry=True)
+    try:
+        return _tk_dialog(title, prompt, hidden=hidden, ok_label="OK", timeout=timeout, has_entry=True)
+    except _TkUnavailable:
+        if sys.platform != "darwin":
+            raise
+        return _osascript_ask(title, prompt, hidden=hidden, timeout=timeout)
 
 
 def dialog_confirm(title: str, prompt: str, ok_label: str = "Save", timeout: int = 0) -> bool:
     """Message with Cancel / ok_label buttons. True only when ok_label is clicked."""
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" and _dialog_backend() == "osascript":
         return bool(_osascript_confirm(title, prompt, ok_label=ok_label, timeout=timeout))
-    return _tk_dialog(title, prompt, ok_label=ok_label, timeout=timeout, has_entry=False) is True
+    try:
+        return _tk_dialog(title, prompt, ok_label=ok_label, timeout=timeout, has_entry=False) is True
+    except _TkUnavailable:
+        if sys.platform != "darwin":
+            raise
+        return bool(_osascript_confirm(title, prompt, ok_label=ok_label, timeout=timeout))
 
 
 def _dlg_title(what: str, step: int = 0, total: int = 0) -> str:
@@ -462,6 +626,49 @@ def _read_values_fd(fd: int, count: int) -> list[str]:
     return lines[:count]
 
 
+def _read_pfile(path: str) -> str:
+    """Test-only file channel (same purpose as --pass-fd, for platforms where extra fds cannot be passed)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            line = f.readline()
+    except OSError as exc:
+        raise VaultKitError(f"failed to read --pass-file: {exc}") from exc
+    if not line:
+        raise VaultKitError("--pass-file did not yield a password line")
+    return line.rstrip("\r\n")
+
+
+def _read_values_file(path: str, count: int) -> list[str]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError as exc:
+        raise VaultKitError(f"failed to read --values-file: {exc}") from exc
+    if len(lines) < count:
+        raise VaultKitError(f"--values-file did not yield enough lines (need {count})")
+    return lines[:count]
+
+
+def _has_pass_channel(a) -> bool:
+    return getattr(a, "pass_fd", None) is not None or bool(getattr(a, "pass_file", None))
+
+
+def _read_password(a) -> str:
+    if getattr(a, "pass_fd", None) is not None:
+        return _read_pfd(a.pass_fd)
+    return _read_pfile(a.pass_file)
+
+
+def _has_values_channel(a) -> bool:
+    return getattr(a, "values_fd", None) is not None or bool(getattr(a, "values_file", None))
+
+
+def _read_values(a, count: int) -> list[str]:
+    if getattr(a, "values_fd", None) is not None:
+        return _read_values_fd(a.values_fd, count)
+    return _read_values_file(a.values_file, count)
+
+
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -487,8 +694,8 @@ def cmd_seal(a) -> int:
     if not src.is_file():
         raise VaultKitError(f"plaintext file not found: {src}")
     data = src.read_bytes()
-    if a.pass_fd is not None:
-        pw = _read_pfd(a.pass_fd)
+    if _has_pass_channel(a):
+        pw = _read_password(a)
     else:
         pw = ask_new_password(requester=getattr(a, "requester", "") or "", timeout=_timeout(a))
         if pw is None:
@@ -500,8 +707,8 @@ def cmd_seal(a) -> int:
         raise VaultKitError(f"target already exists, refusing to overwrite: {out} (rename or move it first)")
     out.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with open(out, "x", encoding="utf-8") as f:
-            f.write(text)
+        with open(out, "xb") as f:   # LF-only bytes on every OS (no CRLF translation)
+            f.write(text.encode("utf-8"))
     except FileExistsError as exc:
         raise VaultKitError(f"target already exists, refusing to overwrite: {out}") from exc
     try:
@@ -515,8 +722,8 @@ def cmd_seal(a) -> int:
 
 def cmd_unseal(a) -> int:
     env = parse_envelope(_read_cipher_text(a.cipher))
-    if a.pass_fd is not None:
-        data = decrypt_envelope(env, _read_pfd(a.pass_fd))
+    if _has_pass_channel(a):
+        data = decrypt_envelope(env, _read_password(a))
     else:
         data = ask_unlock_decrypt(env, requester=getattr(a, "requester", "") or "", timeout=_timeout(a))
         if data is None:
@@ -542,8 +749,8 @@ def cmd_capture(a) -> int:
     where = f" ({a.system})" if a.system else ""
     username = a.username or None
     need_user = bool(a.ask_username) and username is None
-    use_dialog_values = a.values_fd is None
-    use_dialog_pw = a.pass_fd is None
+    use_dialog_values = not _has_values_channel(a)
+    use_dialog_pw = not _has_pass_channel(a)
     confirm_page = use_dialog_values and use_dialog_pw
     total = 0
     if use_dialog_values:
@@ -585,7 +792,7 @@ def cmd_capture(a) -> int:
                 continue
             break
     else:
-        vals = _read_values_fd(a.values_fd, (1 if need_user else 0) + 1)
+        vals = _read_values(a, (1 if need_user else 0) + 1)
         if need_user:
             username, secret = vals[0], vals[-1]
         else:
@@ -602,7 +809,7 @@ def cmd_capture(a) -> int:
             print("Cancelled.", file=sys.stderr)
             return 130
     else:
-        pw = _read_pfd(a.pass_fd)
+        pw = _read_password(a)
 
     rec: dict = {"cred_id": a.id}
     if a.system:
@@ -640,8 +847,8 @@ def cmd_capture(a) -> int:
 
     out.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with open(out, "x", encoding="utf-8") as f:
-            f.write(text)
+        with open(out, "xb") as f:   # LF-only bytes on every OS (no CRLF translation)
+            f.write(text.encode("utf-8"))
     except FileExistsError as exc:
         raise VaultKitError(f"target already exists, refusing to overwrite: {out}") from exc
     try:
@@ -679,8 +886,8 @@ def cmd_exec(a) -> int:
     username = None
     if a.from_file:
         env_obj = parse_envelope(_read_cipher_text(a.from_file))
-        if a.pass_fd is not None:
-            data = decrypt_envelope(env_obj, _read_pfd(a.pass_fd))
+        if _has_pass_channel(a):
+            data = decrypt_envelope(env_obj, _read_password(a))
         else:
             data = ask_unlock_decrypt(env_obj, requester=requester, timeout=timeout)
             if data is None:
@@ -696,8 +903,8 @@ def cmd_exec(a) -> int:
             raise VaultKitError("decrypted record has no usable 'secret' field")
     else:
         need_user = bool(a.user_env) and bool(a.ask_username)
-        if a.values_fd is not None:
-            vals = _read_values_fd(a.values_fd, (1 if need_user else 0) + 1)
+        if _has_values_channel(a):
+            vals = _read_values(a, (1 if need_user else 0) + 1)
             if need_user:
                 username, secret = vals[0], vals[-1]
             else:
@@ -772,6 +979,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--requester", default="", help="who is asking; shown in the dialog")
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds before a dialog gives up (0 = never)")
     p.add_argument("--pass-fd", type=int, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--pass-file", default=None, help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_seal)
 
     p = sub.add_parser("unseal", help="decrypt and print the plaintext to stdout (one password dialog)")
@@ -779,6 +987,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--requester", default="", help="who is asking; shown in the dialog")
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds before a dialog gives up (0 = never)")
     p.add_argument("--pass-fd", type=int, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--pass-file", default=None, help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_unseal)
 
     p = sub.add_parser("info", help="show ciphertext header only (no password)")
@@ -800,7 +1009,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds before a dialog gives up (0 = never)")
     p.add_argument("--json", action="store_true", help="print a machine-readable JSON summary on success")
     p.add_argument("--pass-fd", type=int, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--pass-file", default=None, help=argparse.SUPPRESS)
     p.add_argument("--values-fd", type=int, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--values-file", default=None, help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_capture)
 
     p = sub.add_parser("exec", help="run a command with a secret injected via env (one-time dialog input, or --from stored ciphertext)")
@@ -813,7 +1024,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hint", default="", help="short hint about the value format, shown in the dialog")
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds before a dialog gives up (0 = never)")
     p.add_argument("--pass-fd", type=int, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--pass-file", default=None, help=argparse.SUPPRESS)
     p.add_argument("--values-fd", type=int, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--values-file", default=None, help=argparse.SUPPRESS)
     p.add_argument("command", nargs=argparse.REMAINDER, help="command to run, after --")
     p.set_defaults(func=cmd_exec)
 

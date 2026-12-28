@@ -75,7 +75,9 @@ python3 -m pip install --no-index --find-links wheels cryptography
 python3 -m pip install "cryptography>=44"
 ```
 
-Windows needs a Python build that includes tkinter (the python.org installer does, e.g. `C:\Python311\python.exe` or the `py` launcher). macOS uses the built-in `osascript` dialog and does not need tkinter. Linux uses tkinter.
+The dialog is drawn with tkinter on every platform (the python.org installer for Windows includes it, e.g. `C:\Python311\python.exe` or the `py` launcher; on macOS a Tk window is used when tkinter can start, otherwise the built-in `osascript` dialog is used as a fallback and needs no tkinter). Linux uses tkinter.
+
+Windows notes: ciphertext files are written as LF-only bytes, byte-identical to macOS/Linux; `os.chmod(0o600)` has no effect on Windows (permissions come from your user profile's ACL).
 
 ## Usage
 
@@ -94,6 +96,7 @@ python3 vaultkit.py version
 - `unseal` prompts for the password, decrypts, and writes the plaintext record to stdout. Use `-` to read the ciphertext from stdin.
 - `info` prints the non-secret envelope header (credential id, KDF parameters, created time).
 - `capture` collects a reusable credential through a small dialog wizard: step-numbered prompts ask for the values first (username if `--ask-username`, then the masked secret), then the master password twice, then show a summary page (cred_id, system, username, secret length only, ciphertext fingerprint) with Save / Cancel before anything is written. Invalid input (empty secret, password under 8 characters, passwords differ) re-opens the dialog with the reason instead of ending the command. `--requester` shows who is asking and `--hint` shows the expected format in the dialogs. Stdout prints the id, kind, username, a short fingerprint and the path -- never the value; `--json` prints the same as one JSON object.
+  Masked fields (secret, master password) have a small **eye icon inside the right edge of the input field**: click it to reveal the typed text (it turns into an eye with a slash; click again to hide). Non-secret fields such as the username are shown in plain text. The dialog is drawn with Tk (also on macOS); if tkinter is not usable on macOS, the built-in AppleScript dialog is used instead (text Show/Hide buttons).
 - `exec` runs a command with the secret in its environment (`VAULTKIT_SECRET`, or `--secret-env`). Without `--from` the human types a one-time value in a dialog and nothing is saved; with `--from` a stored record is decrypted in memory and injected (plus `username` into `--user-env`); a wrong password re-opens the dialog with an attempt notice (3 attempts). Values are never placed in argv or printed by VaultKit.
 - `--timeout SEC` (default 300, 0 disables) closes any dialog that is not answered in time; the command then exits with code `4` and nothing is saved.
 - The `--id` given to `seal` is bound to the ciphertext as authenticated data: decrypting with a different id or a modified envelope fails.
@@ -104,7 +107,7 @@ Exit codes: `0` success, `1` usage/format error, `2` wrong password or modified 
 
 The password is read only from the dialog (macOS `osascript`, elsewhere tkinter). There is no `--password` flag, and no password is written to disk or logs. `--pass-fd` exists only for automated tests and integration; it is hidden from `--help`.
 
-Every dialog has an optional timeout (`--timeout`, default 300 seconds) and shows `--requester` lines when supplied. On macOS a Cancel click is recognised both as AppleScript error -128 (older systems) and as `button returned` = "Cancel" (macOS 27+).
+Every dialog has an optional timeout (`--timeout`, default 300 seconds) and shows `--requester` lines when supplied. Dialogs are drawn as a small Tk window on all platforms (inline eye icon in masked fields); on macOS, if tkinter cannot start, the built-in AppleScript dialog is used as a fallback (a Cancel click is recognised both as AppleScript error -128 and as `button returned` = "Cancel").
 
 ## Ciphertext format
 
@@ -138,7 +141,7 @@ The base64 payload is a JSON envelope: format version, `cred_id`, creation time,
 python3 selftest.py
 ```
 
-The self-test covers round-trip encryption/decryption, wrong-password rejection, tamper detection, id binding, code-block inputs and CLI behaviour.
+The self-test covers round-trip encryption/decryption, wrong-password rejection, tamper detection, id binding, code-block inputs, CLI behaviour, the dialog wizard (via a fake `osascript` end-to-end on POSIX and an automated Tk toggle test), and runs on Windows as well (the tests feed passwords/values through temporary files there).
 
 ## License
 
