@@ -56,7 +56,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.2.5"
+VERSION = "1.2.6"
 ARMOR_BEGIN = "-----BEGIN VAULTKIT MESSAGE-----"
 ARMOR_END = "-----END VAULTKIT MESSAGE-----"
 MAX_INPUT = 2 * 1024 * 1024  # 2 MiB
@@ -663,9 +663,12 @@ def _short_path(p: str, limit: int = 46) -> str:
 
 
 def _drop_head_part(a: str) -> str:
-    """Drop the last path piece of A at a separator (keeping the separator); else one char."""
-    cut = max(a.rstrip("/\\").rfind("/"), a.rstrip("/\\").rfind("\\"))
-    return a[:cut + 1] if cut > 0 else a[:-1]
+    """Drop the last path piece of A at a separator (keeping the separator); else all of A."""
+    a2 = a.rstrip("/\\")
+    cut = max(a2.rfind("/"), a2.rfind("\\"))
+    if cut > 0:
+        return a[:cut + 1]
+    return ""
 
 
 def _drop_tail_part(b: str) -> str:
@@ -701,28 +704,43 @@ def _fit_path_lines(prompt: str, measure, max_px: int) -> str:
                 else:
                     mid = len(body) // 2
                     a, b = body[:mid], body[mid:]
-                turn = 1
                 while (a or b) and measure(head + a + "…" + b) > max_px:
-                    a_sep = "/" in a or "\\" in a
-                    b_sep = "/" in b or "\\" in b
-                    if a_sep and b_sep:
-                        if turn == 1 and b:
-                            b = _drop_tail_part(b)
-                        elif a:
-                            a = _drop_head_part(a)
+                    a_break = bool(a) and ("/" in a or "\\" in a)
+                    b_break = bool(b) and ("/" in b or "\\" in b)
+                    if a_break and b_break:
+                        # both sides can drop a whole folder piece: drop the cheaper one
+                        # (the result that stays wider), so a tight budget does not throw
+                        # away the date / folder name when shortening the head was enough
+                        best = None
+                        for ca, cb in ((a, _drop_tail_part(b)), (_drop_head_part(a), b)):
+                            if (ca, cb) == (a, b):
+                                continue
+                            key = (measure(head + ca + "…" + cb), ca != a)
+                            if best is None or key > best[0]:
+                                best = (key, ca, cb)
+                        if best is None:
+                            break
+                        a, b = best[1], best[2]
+                    elif a_break:
+                        na = _drop_head_part(a)
+                        if na == a:
+                            break
+                        a = na
+                    elif b_break:
+                        nb = _drop_tail_part(b)
+                        if nb == b:
+                            break
+                        b = nb
+                    elif a and b:
+                        # single long names with no separator: trim the longer side by a char
+                        if len(a) >= len(b):
+                            a = a[:-1]
                         else:
-                            b = _drop_tail_part(b)
-                        turn ^= 1
-                    elif b_sep:
-                        b = _drop_tail_part(b)
-                    elif a_sep:
-                        a = _drop_head_part(a)
-                    elif len(a) >= len(b) and a:
+                            b = b[1:]
+                    elif a:
                         a = a[:-1]
-                    elif b:
-                        b = b[1:]
                     else:
-                        break
+                        b = b[1:]
                 line = head + a + "…" + b
                 break
         out.append(line)

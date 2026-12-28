@@ -154,6 +154,12 @@ def main():
     assert vk._fit_path_lines(unchanged, fake_measure, 446) == unchanged
     ok("confirm-page path lines are pixel-fitted: label + value stay on one line")
 
+    wide = lambda s: int(8.73 * len(s))  # noqa: E731  (Windows 13pt was ~8.7 px/char in the v1.2.5 re-check)
+    win_line = vk._fit_path_lines("  folder  : " + vk._short_path(win_p), wide, 446)
+    assert wide(win_line) <= 446 and win_line.count("…") == 1, win_line
+    assert win_line == "  folder  : C:/Users/…/2026-12-26-03-41-24/.tmp_gui", win_line
+    ok("wide font drops a head folder piece before the date folder; the value stays readable")
+
     print("== text-container formats ==")
     wrapped = "Some notes\n\n```\n" + vk.encrypt_bytes(CFID, PW, PLAIN) + "```\nEnd\n"
     assert vk.decrypt_envelope(vk.parse_envelope(wrapped), PW) == PLAIN
