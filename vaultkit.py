@@ -7,25 +7,37 @@ Usage:
 
 Commands:
   python3 vaultkit.py seal   <plaintext-file> -o <ciphertext-file> --id <CRED-ID>
-  python3 vaultkit.py unseal <ciphertext-file|-> [--pass-fd N]
+  python3 vaultkit.py unseal <ciphertext-file|-> [--requester NAME] [--timeout SEC]
   python3 vaultkit.py info   <ciphertext-file|->
-  python3 vaultkit.py capture --id <CRED-ID> -o <ciphertext-file> [--system S] [--kind K] [--ask-username] [--username U]
-  python3 vaultkit.py exec   --label "<what for>" [--from <ciphertext-file>] [--ask-username] [--secret-env NAME] [--user-env NAME] -- <command...>
+  python3 vaultkit.py capture --id <CRED-ID> -o <ciphertext-file> [--system S] [--kind K]
+                              [--ask-username] [--username U] [--requester NAME] [--hint TEXT]
+                              [--timeout SEC] [--json]
+  python3 vaultkit.py exec   --label "<what for>" [--from <ciphertext-file>] [--ask-username]
+                              [--secret-env NAME] [--user-env NAME] [--requester NAME] [--hint TEXT]
+                              [--timeout SEC] -- <command...>
   python3 vaultkit.py version
 
-  capture: the human types the secret into the dialog; it is sealed immediately, never
-           printed, never written as plaintext (for reusable credentials).
+  capture: a small dialog wizard. It asks for the values first (username if --ask-username,
+           then the secret), then the master password (typed twice), then shows a summary
+           and asks for confirmation before writing. Invalid input re-opens the dialog with
+           the reason, so nothing has to be retyped from the start. The secret is sealed
+           immediately, never printed, never written as plaintext.
   exec:    inject a secret into a child process environment (never argv, never printed).
            Without --from, the human types a one-time value in the dialog and nothing is
            saved (OTP / verification code / ad-hoc token). With --from, a stored record
-           is decrypted after the master-password dialog and injected the same way.
+           is decrypted in memory after the master-password dialog and injected the same way.
 
 Notes:
   - Ciphertext is ASCII text (BEGIN/END markers around a Base64 JSON envelope).
   - The password is read only from a dialog (macOS native dialog; Tk elsewhere) or
     from --pass-fd for tests. There is no --password flag; nothing is logged.
+  - --timeout N  : seconds before a dialog gives up (default 300, 0 = no timeout).
+  - --requester X: shown at the top of every dialog ("Requested by: X").
   - KDF: scrypt(N=32768,r=8,p=1) -> AES-256-GCM; AAD binds cred_id (changing the id breaks decryption).
   - unseal writes plaintext to stdout only; it does not touch the source or create temp files.
+
+Exit codes:
+  0 ok, 1 error, 2 wrong password, 4 dialog timed out, 130 cancelled by the human.
 """
 from __future__ import annotations
 
@@ -41,7 +53,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 ARMOR_BEGIN = "-----BEGIN VAULTKIT MESSAGE-----"
 ARMOR_END = "-----END VAULTKIT MESSAGE-----"
 MAX_INPUT = 2 * 1024 * 1024  # 2 MiB
@@ -195,74 +207,166 @@ def envelope_info(env: dict) -> dict:
     }
 
 
-# ── Password input (dialog only; never a CLI flag) ─────────────────────
+# ── Dialog layer (dialog only; never a CLI flag; never logged) ─────────
+#
+# The human types secrets into a native dialog and they come back here; the
+# passwords/values never appear in argv, logs or the agent's transcript.
+# Exit codes: 0 ok, 1 error, 2 wrong password, 4 dialog timed out, 130 cancelled.
+# Contract:
+#   ask  -> returns the text on OK, None on Cancel, raises DialogTimeout on timeout
+#   confirm -> True when the OK button is clicked, False on Cancel/timeout
+# macOS AppleScript: a Cancel click is reported either as error -128 (older
+# systems) or normally with `button returned` = "Cancel" (macOS 27+); both paths
+# are handled.
 
-# NOTE: a Cancel click is reported two ways depending on the macOS AppleScript
-# runtime: older builds raise error -128, some builds return normally with
-# `button returned` = "Cancel" and empty text. Treat BOTH as cancelled.
-_OSA_ASK_HIDDEN = """
-on run argv
-  set t to item 1 of argv
-  set p to item 2 of argv
-  try
-    set r to display dialog p with title t default answer "" with hidden answer buttons {"Cancel", "OK"} default button "OK" with icon caution
-  on error number -128
-    return "__VAULTKIT_CANCEL__"
-  end try
-  if (button returned of r) is "Cancel" then return "__VAULTKIT_CANCEL__"
-  return text returned of r
-end run
-"""
-
-_OSA_ASK_VISIBLE = """
-on run argv
-  set t to item 1 of argv
-  set p to item 2 of argv
-  try
-    set r to display dialog p with title t default answer "" buttons {"Cancel", "OK"} default button "OK" with icon caution
-  on error number -128
-    return "__VAULTKIT_CANCEL__"
-  end try
-  if (button returned of r) is "Cancel" then return "__VAULTKIT_CANCEL__"
-  return text returned of r
-end run
-"""
+SENTINEL_CANCEL = "__VAULTKIT_CANCEL__"
+SENTINEL_TIMEOUT = "__VAULTKIT_TIMEOUT__"
+DEFAULT_TIMEOUT = 300  # seconds; 0 disables the timeout
+DIALOG_ATTEMPTS = 3    # wrong master-password attempts before giving up
 
 
-def _osascript_ask(title: str, prompt: str, hidden: bool = True):
-    """Native macOS dialog (no Tk/Tcl needed); returns None on cancel."""
+class DialogTimeout(VaultKitError):
+    """The human did not answer the dialog within --timeout seconds."""
+
+    def __init__(self, seconds: int):
+        super().__init__(
+            f"dialog timed out after {int(seconds)}s — nothing was saved and no command was started"
+        )
+        self.seconds = int(seconds)
+
+
+def _timeout(a) -> int:
+    t = getattr(a, "timeout", DEFAULT_TIMEOUT)
+    if t is None:
+        t = DEFAULT_TIMEOUT
+    if isinstance(t, bool) or not isinstance(t, int) or t < 0:
+        raise VaultKitError("--timeout must be a non-negative number of seconds (0 = no timeout)")
+    return t
+
+
+def _giving_up(timeout: int) -> str:
+    return f" giving up after {int(timeout)}" if timeout else ""
+
+
+def _osa_run(script: str, *args) -> str:
     try:
-        cp = subprocess.run(["osascript", "-e", _OSA_ASK_HIDDEN if hidden else _OSA_ASK_VISIBLE, title, prompt],
-                            capture_output=True, text=True)
+        cp = subprocess.run(["osascript", "-e", script, *args], capture_output=True, text=True)
     except FileNotFoundError as exc:
         raise VaultKitError("osascript not found; cannot show the dialog") from exc
     if cp.returncode != 0:
         raise VaultKitError("dialog failed: " + (cp.stderr.strip()[:200] or "unknown error"))
-    out = cp.stdout[:-1] if cp.stdout.endswith("\n") else cp.stdout
-    if out == "__VAULTKIT_CANCEL__":
+    return cp.stdout[:-1] if cp.stdout.endswith("\n") else cp.stdout
+
+
+def _osascript_ask(title: str, prompt: str, hidden: bool = False, timeout: int = 0):
+    script = (
+        "on run argv\n"
+        "  set t to item 1 of argv\n"
+        "  set p to item 2 of argv\n"
+        "  try\n"
+        '    set r to display dialog p with title t default answer ""'
+        + (" with hidden answer" if hidden else "")
+        + _giving_up(timeout)
+        + ' buttons {"Cancel", "OK"} default button "OK" with icon caution\n'
+        "  on error number -128\n"
+        f'    return "{SENTINEL_CANCEL}"\n'
+        "  end try\n"
+        "  try\n"
+        f'    if (gave up of r) is true then return "{SENTINEL_TIMEOUT}"\n'
+        "  end try\n"
+        f'  if (button returned of r) is "Cancel" then return "{SENTINEL_CANCEL}"\n'
+        "  return text returned of r\n"
+        "end run"
+    )
+    out = _osa_run(script, title, prompt)
+    if out == SENTINEL_CANCEL:
         return None
+    if out == SENTINEL_TIMEOUT:
+        raise DialogTimeout(timeout)
     return out
 
 
-def _tk_ask(title: str, prompt: str, hidden: bool = True):
-    """Use the native macOS dialog on Darwin, Tk dialog elsewhere. Returns None on cancel."""
-    if sys.platform == "darwin":
-        return _osascript_ask(title, prompt, hidden=hidden)
+def _osascript_confirm(title: str, prompt: str, ok_label: str = "Save", timeout: int = 0) -> bool:
+    script = (
+        "on run argv\n"
+        "  set t to item 1 of argv\n"
+        "  set p to item 2 of argv\n"
+        "  set b to item 3 of argv\n"
+        "  try\n"
+        '    set r to display dialog p with title t buttons {"Cancel", b} default button b with icon caution'
+        + _giving_up(timeout) + "\n"
+        "  on error number -128\n"
+        f'    return "{SENTINEL_CANCEL}"\n'
+        "  end try\n"
+        "  try\n"
+        f'    if (gave up of r) is true then return "{SENTINEL_TIMEOUT}"\n'
+        "  end try\n"
+        f'  if (button returned of r) is "Cancel" then return "{SENTINEL_CANCEL}"\n'
+        "  return button returned of r\n"
+        "end run"
+    )
+    out = _osa_run(script, title, prompt, ok_label)
+    if out == SENTINEL_CANCEL:
+        return False
+    if out == SENTINEL_TIMEOUT:
+        raise DialogTimeout(timeout)
+    return out == ok_label
+
+
+def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "OK",
+               timeout: int = 0, has_entry: bool = True):
+    """Custom Tk dialog (used outside macOS). Returns entered text / True on OK, None on cancel."""
     try:
         import tkinter as tk
-        from tkinter import simpledialog
     except Exception as exc:
         raise VaultKitError(f"no usable GUI (tkinter): {exc}") from exc
     root = tk.Tk()
     try:
         root.withdraw()
-        root.focus_force()
         try:
             root.attributes("-topmost", True)
         except Exception:
             pass
-        root.update()
-        return simpledialog.askstring(title, prompt, show="*" if hidden else None, parent=root)
+        top = tk.Toplevel(root)
+        top.title(title)
+        try:
+            top.attributes("-topmost", True)
+        except Exception:
+            pass
+        tk.Label(top, text=prompt, justify="left", wraplength=560).pack(padx=12, pady=(12, 6))
+        ent = None
+        if has_entry:
+            ent = tk.Entry(top, show="*" if hidden else "", width=46)
+            ent.pack(padx=12, pady=6)
+            ent.focus_set()
+        state = {"value": None, "timed_out": False}
+
+        def _ok(event=None):
+            state["value"] = ent.get() if ent is not None else True
+            top.destroy()
+
+        def _cancel(event=None):
+            state["value"] = None
+            top.destroy()
+
+        def _on_timeout():
+            if not state["value"] and top.winfo_exists():
+                state["timed_out"] = True
+                top.destroy()
+
+        bar = tk.Frame(top)
+        bar.pack(padx=12, pady=(4, 12))
+        tk.Button(bar, text="Cancel", command=_cancel).pack(side="left", padx=4)
+        tk.Button(bar, text=ok_label, command=_ok).pack(side="left", padx=4)
+        top.bind("<Return>", _ok)
+        top.bind("<Escape>", _cancel)
+        if timeout:
+            top.after(int(timeout) * 1000, _on_timeout)
+        top.grab_set()
+        root.wait_window(top)
+        if state["timed_out"]:
+            raise DialogTimeout(timeout)
+        return state["value"]
     finally:
         try:
             root.destroy()
@@ -270,23 +374,68 @@ def _tk_ask(title: str, prompt: str, hidden: bool = True):
             pass
 
 
-def gui_new_password(cred_id: str) -> str | None:
-    title = "VaultKit · Encrypt"
-    pw = _tk_ask(title, f"Set a new password for {cred_id} (at least 8 characters):")
-    if pw is None:
-        return None
-    if len(pw) < 8:
-        raise VaultKitError("password must be at least 8 characters")
-    pw2 = _tk_ask(title, "Type it again to confirm:")
-    if pw2 is None:
-        return None
-    if pw != pw2:
-        raise VaultKitError("passwords do not match")
-    return pw
+def dialog_ask(title: str, prompt: str, hidden: bool = False, timeout: int = 0):
+    """One text field. Returns the typed string, or None if the human cancelled."""
+    if sys.platform == "darwin":
+        return _osascript_ask(title, prompt, hidden=hidden, timeout=timeout)
+    return _tk_dialog(title, prompt, hidden=hidden, ok_label="OK", timeout=timeout, has_entry=True)
 
 
-def gui_unlock_password(cred_id: str) -> str | None:
-    return _tk_ask("VaultKit · Unlock", f"Enter the password to unlock {cred_id}:")
+def dialog_confirm(title: str, prompt: str, ok_label: str = "Save", timeout: int = 0) -> bool:
+    """Message with Cancel / ok_label buttons. True only when ok_label is clicked."""
+    if sys.platform == "darwin":
+        return bool(_osascript_confirm(title, prompt, ok_label=ok_label, timeout=timeout))
+    return _tk_dialog(title, prompt, ok_label=ok_label, timeout=timeout, has_entry=False) is True
+
+
+def _dlg_title(what: str, step: int = 0, total: int = 0) -> str:
+    return f"VaultKit · {what} — Step {step}/{total}" if step and total else f"VaultKit · {what}"
+
+
+def _dlg_body(*lines: str) -> str:
+    return "\n".join(x for x in lines if x)
+
+
+def ask_new_password(requester: str = "", timeout: int = 0, step: int = 0, total: int = 0):
+    """Set a new master password (>= 8 chars, typed twice). Retries inside the dialog; None on cancel."""
+    notice = ""
+    head = [f"Step {step}/{total}" if step and total else "", f"Requested by: {requester}" if requester else ""]
+    while True:
+        prompt = _dlg_body(
+            *head, notice,
+            "Choose the master password that will lock this ciphertext (at least 8 characters).",
+            "It is never stored: if it is lost, the ciphertext cannot be recovered.",
+        )
+        pw = dialog_ask(_dlg_title("Encrypt", step, total), prompt, hidden=True, timeout=timeout)
+        if pw is None:
+            return None
+        if len(pw) < 8:
+            notice = "That password was shorter than 8 characters — please choose another."
+            continue
+        prompt2 = _dlg_body(*head, "Type the same master password again to confirm.")
+        pw2 = dialog_ask(_dlg_title("Encrypt", step, total), prompt2, hidden=True, timeout=timeout)
+        if pw2 is None:
+            return None
+        if pw2 != pw:
+            notice = "The two entries did not match — please start over."
+            continue
+        return pw
+
+
+def ask_unlock_decrypt(env: dict, requester: str = "", timeout: int = 0, attempts: int = DIALOG_ATTEMPTS):
+    """Ask for the master password until it decrypts env. None on cancel; raises BadPassword after attempts."""
+    notice = ""
+    head = [f"Requested by: {requester}" if requester else ""]
+    for i in range(attempts):
+        prompt = _dlg_body(*head, notice, f"Enter the master password to unlock {env['cred_id']}.")
+        pw = dialog_ask("VaultKit · Unlock", prompt, hidden=True, timeout=timeout)
+        if pw is None:
+            return None
+        try:
+            return decrypt_envelope(env, pw)
+        except BadPassword:
+            notice = f"Wrong password (attempt {i + 1} of {attempts}) — try again, or click Cancel."
+    raise BadPassword("wrong password, or the ciphertext was modified")
 
 
 def _read_pfd(fd: int) -> str:
@@ -341,7 +490,7 @@ def cmd_seal(a) -> int:
     if a.pass_fd is not None:
         pw = _read_pfd(a.pass_fd)
     else:
-        pw = gui_new_password(a.id)
+        pw = ask_new_password(requester=getattr(a, "requester", "") or "", timeout=_timeout(a))
         if pw is None:
             print("Cancelled.", file=sys.stderr)
             return 130
@@ -367,13 +516,12 @@ def cmd_seal(a) -> int:
 def cmd_unseal(a) -> int:
     env = parse_envelope(_read_cipher_text(a.cipher))
     if a.pass_fd is not None:
-        pw = _read_pfd(a.pass_fd)
+        data = decrypt_envelope(env, _read_pfd(a.pass_fd))
     else:
-        pw = gui_unlock_password(env["cred_id"])
-        if pw is None:
+        data = ask_unlock_decrypt(env, requester=getattr(a, "requester", "") or "", timeout=_timeout(a))
+        if data is None:
             print("Cancelled.", file=sys.stderr)
             return 130
-    data = decrypt_envelope(env, pw)
     out = getattr(sys.stdout, "buffer", None)
     if out is None:
         sys.stdout.write(data.decode("utf-8", errors="replace"))
@@ -384,42 +532,78 @@ def cmd_unseal(a) -> int:
 
 
 def cmd_capture(a) -> int:
-    """Ask the human for a reusable credential in dialogs and seal it at once."""
+    """Dialog wizard: values first, master password next, confirm page last; then seal in memory."""
     out = Path(a.out)
     if out.exists():
         raise VaultKitError(f"target already exists, refusing to overwrite: {out} (rename or move it first)")
-    if a.pass_fd is not None:
-        pw = _read_pfd(a.pass_fd)
-    else:
-        pw = gui_new_password(a.id)
-        if pw is None:
-            print("Cancelled.", file=sys.stderr)
-            return 130
+    timeout = _timeout(a)
+    requester = getattr(a, "requester", "") or ""
+    hint = getattr(a, "hint", "") or ""
+    where = f" ({a.system})" if a.system else ""
     username = a.username or None
     need_user = bool(a.ask_username) and username is None
-    where = f" ({a.system})" if a.system else ""
-    if a.values_fd is not None:
+    use_dialog_values = a.values_fd is None
+    use_dialog_pw = a.pass_fd is None
+    confirm_page = use_dialog_values and use_dialog_pw
+    total = 0
+    if use_dialog_values:
+        total = (1 if need_user else 0) + 1 + (1 if use_dialog_pw else 0) + (1 if confirm_page else 0)
+    step = 0
+    head = [f"Requested by: {requester}" if requester else ""]
+
+    if use_dialog_values:
+        if need_user:
+            step += 1
+            notice = ""
+            while True:
+                prompt = _dlg_body(
+                    f"Step {step}/{total}", *head, notice,
+                    f"Enter the username for {a.id}{where}.",
+                    "It is stored as plain metadata (not a secret). Leave it empty if there is none.",
+                )
+                u = dialog_ask(_dlg_title("Capture", step, total), prompt, hidden=False, timeout=timeout)
+                if u is None:
+                    print("Cancelled.", file=sys.stderr)
+                    return 130
+                username = u.strip() or None
+                break
+        step += 1
+        notice = ""
+        while True:
+            prompt = _dlg_body(
+                f"Step {step}/{total}", *head, notice,
+                f"Enter the secret for {a.id}{where}.",
+                hint,
+                "It goes straight into the encrypted record — never printed, never shown to the agent.",
+            )
+            secret = dialog_ask(_dlg_title("Capture", step, total), prompt, hidden=True, timeout=timeout)
+            if secret is None:
+                print("Cancelled.", file=sys.stderr)
+                return 130
+            if secret == "":
+                notice = "The secret was empty — nothing captured yet. Please enter it again."
+                continue
+            break
+    else:
         vals = _read_values_fd(a.values_fd, (1 if need_user else 0) + 1)
         if need_user:
             username, secret = vals[0], vals[-1]
         else:
             secret = vals[0]
-    else:
-        if need_user:
-            username = _tk_ask("VaultKit · Capture",
-                               f"Enter username for {a.id}{where}. It will be stored in the sealed record:",
-                               hidden=False)
-            if username is None:
-                print("Cancelled.", file=sys.stderr)
-                return 130
-        secret = _tk_ask("VaultKit · Capture",
-                         f"Enter secret for {a.id}{where}. It is sealed immediately and never printed:",
-                         hidden=True)
-        if secret is None:
+        if not secret:
+            raise VaultKitError("secret is empty; nothing captured")
+
+    if use_dialog_pw:
+        if use_dialog_values:
+            step += 1
+        pw = ask_new_password(requester=requester, timeout=timeout,
+                              step=step if use_dialog_values else 0, total=total)
+        if pw is None:
             print("Cancelled.", file=sys.stderr)
             return 130
-    if not secret:
-        raise VaultKitError("secret is empty; nothing captured")
+    else:
+        pw = _read_pfd(a.pass_fd)
+
     rec: dict = {"cred_id": a.id}
     if a.system:
         rec["system"] = a.system
@@ -434,6 +618,26 @@ def cmd_capture(a) -> int:
             rec[k] = v
     rec["updated"] = _now_iso()
     text = encrypt_bytes(a.id, pw, json.dumps(rec, ensure_ascii=False, indent=2).encode("utf-8"))
+    text_bytes = text.encode("utf-8")
+    fp = hashlib.sha256(text_bytes).hexdigest()[:16]
+
+    if confirm_page:
+        step += 1
+        summary = _dlg_body(
+            f"Step {step}/{total}", *head,
+            "Save this credential?",
+            f"  cred_id : {a.id}",
+            f"  system  : {a.system or '-'}",
+            f"  kind    : {a.kind}",
+            f"  username: {username or '(none)'}",
+            f"  secret  : hidden, {len(secret)} characters",
+            f"  file    : {out}  ({len(text_bytes)} bytes, sha256:{fp})",
+            "Cancel discards it; nothing is written.",
+        )
+        if not dialog_confirm(_dlg_title("Confirm", step, total), summary, ok_label="Save", timeout=timeout):
+            print("Cancelled.", file=sys.stderr)
+            return 130
+
     out.parent.mkdir(parents=True, exist_ok=True)
     try:
         with open(out, "x", encoding="utf-8") as f:
@@ -444,9 +648,15 @@ def cmd_capture(a) -> int:
         os.chmod(out, 0o600)
     except OSError:
         pass
-    fp = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-    print(f"Captured -> {out}  (cred_id={a.id}, kind={a.kind}, sha256:{fp}, {len(text.encode('utf-8'))} bytes)")
-    print("The secret was typed in the dialog; no plaintext file was created. Keep the ciphertext where your workflow stores credentials.")
+    if getattr(a, "json", False):
+        print(json.dumps({
+            "cred_id": a.id, "system": a.system or None, "kind": a.kind, "username": username,
+            "path": str(out), "bytes": len(text_bytes), "sha256": fp,
+        }, ensure_ascii=False))
+    else:
+        print(f"Captured -> {out}  (cred_id={a.id}, kind={a.kind}, username={username or '-'}, "
+              f"sha256:{fp}, {len(text_bytes)} bytes)")
+        print("The secret was typed in the dialog; no plaintext file was created. Keep the ciphertext where your workflow stores credentials.")
     return 0
 
 
@@ -462,18 +672,22 @@ def cmd_exec(a) -> int:
         raise VaultKitError(f"invalid --secret-env name: {senv!r}")
     if a.user_env and not ENV_NAME_RE.match(a.user_env):
         raise VaultKitError(f"invalid --user-env name: {a.user_env!r}")
+    timeout = _timeout(a)
+    requester = getattr(a, "requester", "") or ""
+    hint = getattr(a, "hint", "") or ""
+    head = [f"Requested by: {requester}" if requester else ""]
     username = None
     if a.from_file:
         env_obj = parse_envelope(_read_cipher_text(a.from_file))
         if a.pass_fd is not None:
-            pw = _read_pfd(a.pass_fd)
+            data = decrypt_envelope(env_obj, _read_pfd(a.pass_fd))
         else:
-            pw = gui_unlock_password(env_obj["cred_id"])
-            if pw is None:
+            data = ask_unlock_decrypt(env_obj, requester=requester, timeout=timeout)
+            if data is None:
                 print("Cancelled.", file=sys.stderr)
                 return 130
         try:
-            rec = json.loads(decrypt_envelope(env_obj, pw).decode("utf-8"))
+            rec = json.loads(data.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as exc:
             raise VaultKitError("decrypted record is not valid JSON") from exc
         secret = rec.get("secret") if isinstance(rec, dict) else None
@@ -489,20 +703,41 @@ def cmd_exec(a) -> int:
             else:
                 secret = vals[0]
         else:
+            total = (1 if need_user else 0) + 1
+            step = 0
             if need_user:
-                username = _tk_ask("VaultKit · One-time input",
-                                   f"{a.label}\nEnter username. NOT saved; used only by the launched command.",
-                                   hidden=False)
-                if username is None:
+                step += 1
+                notice = ""
+                while True:
+                    prompt = _dlg_body(
+                        f"Step {step}/{total}", *head, notice, a.label,
+                        f"Enter the username for this one-time use. NOT saved; passed only as ${a.user_env}.",
+                    )
+                    u = dialog_ask(_dlg_title("One-time input", step, total), prompt, hidden=False, timeout=timeout)
+                    if u is None:
+                        print("Cancelled.", file=sys.stderr)
+                        return 130
+                    if not u.strip():
+                        notice = "The username was empty — it is required for --user-env. Please enter it again."
+                        continue
+                    username = u.strip()
+                    break
+            step += 1
+            notice = ""
+            while True:
+                prompt = _dlg_body(
+                    f"Step {step}/{total}", *head, notice, a.label, hint,
+                    f"Enter the one-time value. NOT saved; passed only to the launched command as ${senv}.",
+                    "Do not paste this into chat.",
+                )
+                secret = dialog_ask(_dlg_title("One-time input", step, total), prompt, hidden=True, timeout=timeout)
+                if secret is None:
                     print("Cancelled.", file=sys.stderr)
                     return 130
-            secret = _tk_ask("VaultKit · One-time input",
-                             f"{a.label}\nEnter the one-time value / secret. NOT saved; passed only to the launched "
-                             f"command as ${senv}. Do not paste this into chat.",
-                             hidden=True)
-            if secret is None:
-                print("Cancelled.", file=sys.stderr)
-                return 130
+                if secret == "":
+                    notice = "The value was empty — the command was not started. Please enter it again."
+                    continue
+                break
         if not secret:
             raise VaultKitError("secret is empty; command not started")
     child_env = os.environ.copy()
@@ -534,11 +769,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("plain", help="plaintext file path (JSON recommended)")
     p.add_argument("-o", "--out", required=True, help="output ciphertext file (must not exist)")
     p.add_argument("--id", required=True, help="credential id, e.g. CRED-EXAMPLE-01; bound during decryption")
+    p.add_argument("--requester", default="", help="who is asking; shown in the dialog")
+    p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds before a dialog gives up (0 = never)")
     p.add_argument("--pass-fd", type=int, default=None, help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_seal)
 
     p = sub.add_parser("unseal", help="decrypt and print the plaintext to stdout (one password dialog)")
     p.add_argument("cipher", help="ciphertext file; '-' reads from stdin")
+    p.add_argument("--requester", default="", help="who is asking; shown in the dialog")
+    p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds before a dialog gives up (0 = never)")
     p.add_argument("--pass-fd", type=int, default=None, help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_unseal)
 
@@ -556,6 +795,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--url", default=None, help="optional non-secret metadata")
     p.add_argument("--scope", default=None, help="optional non-secret metadata")
     p.add_argument("--note", default=None, help="optional non-secret metadata")
+    p.add_argument("--requester", default="", help="who is asking; shown in the dialog")
+    p.add_argument("--hint", default="", help="short hint about the secret format, shown in the dialog (not stored)")
+    p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds before a dialog gives up (0 = never)")
+    p.add_argument("--json", action="store_true", help="print a machine-readable JSON summary on success")
     p.add_argument("--pass-fd", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument("--values-fd", type=int, default=None, help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_capture)
@@ -566,6 +809,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ask-username", action="store_true", help="also ask the human for a username (with --user-env)")
     p.add_argument("--secret-env", default="VAULTKIT_SECRET", help="child env var that receives the secret (default VAULTKIT_SECRET)")
     p.add_argument("--user-env", default=None, help="child env var that receives the username (optional)")
+    p.add_argument("--requester", default="", help="who is asking; shown in the dialog")
+    p.add_argument("--hint", default="", help="short hint about the value format, shown in the dialog")
+    p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds before a dialog gives up (0 = never)")
     p.add_argument("--pass-fd", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument("--values-fd", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument("command", nargs=argparse.REMAINDER, help="command to run, after --")
@@ -591,6 +837,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         return int(a.func(a) or 0)
+    except DialogTimeout as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
     except BadPassword as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

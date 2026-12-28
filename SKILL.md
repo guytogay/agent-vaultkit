@@ -37,21 +37,26 @@ Before you ask the human for anything, classify the value yourself:
 ```bash
 python3 <path-to>/vaultkit.py capture --id CRED-<SYSTEM>-NN -o <file.vk> \
     --system "<service>" --kind <password|api_key|token|login> [--ask-username] \
-    [--url <url>] [--scope "<scope>"] [--note "<note>"]
+    [--requester "<who is asking, e.g. your agent name>"] [--hint "<expected format, e.g. ghp_...>"] \
+    [--url <url>] [--scope "<scope>"] [--note "<note>"] [--timeout 300] [--json]
 ```
 
-- The human types the username (if `--ask-username`) and the secret into native dialogs. The secret is sealed in memory and written straight to the `.vk` ciphertext; no plaintext file is created and the secret is never printed.
-- Stdout shows only `cred_id`, `kind`, a short SHA-256 fingerprint and the output path. Report only those plus where you stored it.
+- The flow is a small dialog wizard with step numbers, in this order: (1) username if `--ask-username`; (2) the secret (masked; your `--hint` is shown); (3) the master password, typed twice; (4) a summary page (cred_id, system, username, only the secret length, ciphertext fingerprint) with **Save / Cancel**.
+- Invalid input re-opens the same dialog with the reason (secret empty, password under 8 characters, the two passwords differ) -- the human does not have to start over.
+- `--requester` is shown at the top of every dialog ("Requested by: ..."): use it so the human knows which agent is asking.
+- The human types in native dialogs. The secret is sealed in memory and written only after they click Save; no plaintext file is created and the secret is never printed.
+- Stdout shows `cred_id`, `kind`, `username`, a short SHA-256 fingerprint and the output path. With `--json` stdout is a single JSON object `{cred_id, system, kind, username, path, bytes, sha256}` -- read the username from there instead of asking the human again. Report only those fields plus where you stored it.
 - Store/register the ciphertext in your workflow (notes, config repo, etc.) exactly as for `seal`. Do not echo the secret.
-- The dialog also asks the human for the master password (twice).
+- `--timeout SEC` (default 300, 0 = no timeout) closes the dialog if the human does not answer; the exit code is then `4` and nothing is saved.
 
 ### Passing a one-time value (nothing is stored)
 
 ```bash
-python3 <path-to>/vaultkit.py exec --label "<what it is for>" -- <command...>
+python3 <path-to>/vaultkit.py exec --label "<what it is for>" [--requester "<agent>"] [--hint "<format>"] \
+    [--timeout 300] -- <command...>
 ```
 
-- The dialog says the value is NOT saved and shows your `--label` (say clearly what it is for, e.g. "SSH OTP for server X").
+- The dialog says the value is NOT saved and shows your `--label` (say clearly what it is for, e.g. "SSH OTP for server X"), plus `--requester`/`--hint` when given. Step numbers are shown when a username is also asked (`--ask-username --user-env NAME`); an empty value re-opens the dialog with the reason.
 - The value is placed only in the child process environment as `VAULTKIT_SECRET` (change with `--secret-env NAME`). It is never put in argv and never printed by VaultKit.
 - Reference the variable inside the command (e.g. `sh -c '... "$VAULTKIT_SECRET" ...'`), never `echo` it. When the command exits the value is gone.
 - Never run `seal` or `capture` on a one-time code.
@@ -63,7 +68,7 @@ python3 <path-to>/vaultkit.py exec --label "<what it is for>" --from <file.vk> \
     [--user-env VAULTKIT_USER] -- <command...>
 ```
 
-After the master-password dialog the record is decrypted in memory and only `secret` (and `username`, if `--user-env` is given) is injected into the child environment. Prefer this over `unseal` when the command can read environment variables, so the plaintext does not pass through your context.
+After the master-password dialog the record is decrypted in memory and only `secret` (and `username`, if `--user-env` is given) is injected into the child environment. Prefer this over `unseal` when the command can read environment variables, so the plaintext does not pass through your context. A wrong password re-opens the dialog with an attempt notice (3 attempts, then exit `2`); `--requester` is shown on the unlock dialog too.
 
 ## Reading a credential
 
@@ -101,7 +106,7 @@ Rotating the shared password (not the values) means repeating `unseal` + `seal` 
 
 ## Exit codes
 
-`0` success · `2` wrong password or modified ciphertext (stop and tell the user) · `130` cancelled by the user (stop) · `1` other error.
+`0` success · `2` wrong password or modified ciphertext after 3 attempts (stop and tell the user) · `4` dialog timed out (`--timeout`, nothing was saved / no command started) · `130` cancelled by the user or Save was not clicked (stop) · `1` other error.
 
 ## If the tool is not available
 

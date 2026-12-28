@@ -48,7 +48,7 @@ def _pipe_line(text):
     return r
 
 
-def run_cli(args, pass_pw=None, stdin_bytes=None, values=None):
+def run_cli(args, pass_pw=None, stdin_bytes=None, values=None, env=None):
     """Run the CLI. Tests inject the hidden --pass-fd / --values-fd channels (never CLI flags in real use)."""
     full = [sys.executable, str(HERE / "vaultkit.py")]
     extra = []
@@ -88,7 +88,7 @@ def run_cli(args, pass_pw=None, stdin_bytes=None, values=None):
             extra += ["--values-fd", str(fd)]
     _insert(extra)
     try:
-        cp = subprocess.run(full, input=input_bytes, capture_output=True, pass_fds=tuple(pass_fds), timeout=60)
+        cp = subprocess.run(full, input=input_bytes, capture_output=True, pass_fds=tuple(pass_fds), timeout=60, env=env)
     finally:
         for fd in fds_to_close:
             try:
@@ -175,107 +175,254 @@ def main():
         assert sorted(p.name for p in td.iterdir()) == ["plain.json", "sealed.vk"]
         ok("source file untouched, no temp files left behind")
 
-    print("== capture (dialog intake, no plaintext file) ==")
+    print("== capture via --values-fd / --pass-fd (non-interactive channels) ==")
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         cap_out = td / "CRED-VKTEST-CAP.vk"
-        answer = {"i": 0, "vals": ["demo-user", "VK-CAPTURE-SECRET-2026"]}
-        orig_new, orig_ask = vk.gui_new_password, vk._tk_ask
+        cp = run_cli(["capture", "--id", CFID + "-CAP", "-o", str(cap_out), "--system", "Example",
+                      "--kind", "password", "--ask-username", "--url", "https://example.invalid", "--json"],
+                     pass_pw=PW, values=["demo-user", "VK-CAPTURE-SECRET-2026"])
+        assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
+        out_txt = cp.stdout.decode("utf-8")
+        assert "VK-CAPTURE-SECRET-2026" not in out_txt
+        j = json.loads(out_txt)
+        assert j["cred_id"] == CFID + "-CAP" and j["username"] == "demo-user"
+        assert j["bytes"] == cap_out.stat().st_size and j["path"] == str(cap_out)
+        assert len(j["sha256"]) == 16 and j["kind"] == "password" and j["system"] == "Example"
+        rec = json.loads(vk.decrypt_envelope(vk.parse_envelope(cap_out.read_text(encoding="utf-8")), PW))
+        assert rec["cred_id"] == CFID + "-CAP" and rec["username"] == "demo-user"
+        assert rec["secret"] == "VK-CAPTURE-SECRET-2026" and rec["kind"] == "password" and rec["system"] == "Example"
+        if os.name != "nt":
+            assert (cap_out.stat().st_mode & 0o777) == 0o600
+        ok("capture: JSON summary has username + fingerprint, never the secret; record decrypts; mode 600")
+
+        cp = run_cli(["capture", "--id", CFID + "-CAP", "-o", str(cap_out)], pass_pw=PW, values=["x"])
+        assert cp.returncode == 1 and "already exists" in cp.stderr.decode("utf-8", "replace")
+        ok("capture: refuses to overwrite an existing ciphertext")
+
+        print("== exec (secret injected via env only; non-interactive channels) ==")
+        child = ("import os,sys; v=os.environ.get('VAULTKIT_SECRET'); "
+                 "assert v and v not in ' '.join(sys.argv); "
+                 "sys.exit(0 if v=='ONE-TIME-OTP-123456' else 9)")
+        before = sorted(p.name for p in td.iterdir())
+        cp = run_cli(["exec", "--label", "one-time verification code", "--", sys.executable, "-c", child],
+                     values=["ONE-TIME-OTP-123456"])
+        after = sorted(p.name for p in td.iterdir())
+        assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
+        assert b"ONE-TIME-OTP" not in cp.stdout and b"ONE-TIME-OTP" not in cp.stderr
+        assert before == after
+        ok("exec (one-time): value reaches the child via env, not argv, not printed, not saved")
+
+        cp = run_cli(["exec", "--label", "exit code test", "--", sys.executable, "-c", "import sys; sys.exit(7)"],
+                     values=["does-not-matter"])
+        assert cp.returncode == 7
+        ok("exec: propagates the child exit code")
+
+        child2 = ("import os,sys; "
+                  "ok = os.environ.get('VK_SECRET')=='VK-CAPTURE-SECRET-2026' and os.environ.get('VK_USER')=='demo-user'; "
+                  "print('user', os.environ.get('VK_USER')); sys.exit(0 if ok else 9)")
+        cp = run_cli(["exec", "--label", "use stored credential", "--from", str(cap_out),
+                      "--secret-env", "VK_SECRET", "--user-env", "VK_USER", "--", sys.executable, "-c", child2],
+                     pass_pw=PW)
+        assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
+        assert b"VK-CAPTURE-SECRET-2026" not in cp.stdout and b"VK-CAPTURE-SECRET-2026" not in cp.stderr
+        ok("exec (--from): stored record is unlocked by password and injected via env only")
+
+        orig_dialog = vk.dialog_ask
         try:
-            vk.gui_new_password = lambda cred_id: PW
-            vk._tk_ask = lambda title, prompt, hidden=True: answer["vals"][answer.__setitem__("i", answer["i"] + 1) or answer["i"] - 1]
-            ns = SimpleNamespace(id=CFID + "-CAP", out=str(cap_out), system="Example", kind="password",
-                                 username=None, ask_username=True, url="https://example.invalid",
-                                 scope=None, note=None, pass_fd=None, values_fd=None)
-            import io, contextlib
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                rc = vk.cmd_capture(ns)
-            printed = buf.getvalue()
-            assert rc == 0 and cap_out.is_file()
-            assert "VK-CAPTURE-SECRET-2026" not in printed
-            rec = json.loads(vk.decrypt_envelope(vk.parse_envelope(cap_out.read_text(encoding="utf-8")), PW))
-            assert rec["cred_id"] == CFID + "-CAP" and rec["username"] == "demo-user"
-            assert rec["secret"] == "VK-CAPTURE-SECRET-2026" and rec["kind"] == "password" and rec["system"] == "Example"
-            if os.name != "nt":
-                assert (cap_out.stat().st_mode & 0o777) == 0o600
-            ok("capture: dialog values are sealed into a record; stdout has no secret; no plaintext file")
-
-            expect_error("capture: refuses to overwrite an existing ciphertext", vk.VaultKitError,
-                         lambda: vk.cmd_capture(ns))
-
-            vk.gui_new_password = lambda cred_id: None
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-                rc = vk.cmd_capture(SimpleNamespace(**{**vars(ns), "out": str(td / "cancelled.vk")}))
-            assert rc == 130 and not (td / "cancelled.vk").exists()
-            ok("capture: cancelled master password returns 130 and writes nothing")
-
-            print("== exec (secret injected via env only) ==")
-            child = ("import os,sys; v=os.environ.get('VAULTKIT_SECRET'); "
-                     "assert v and v not in ' '.join(sys.argv); "
-                     "sys.exit(0 if v=='ONE-TIME-OTP-123456' else 9)")
-            before = sorted(p.name for p in td.iterdir())
-            cp = run_cli(["exec", "--label", "one-time verification code", "--", sys.executable, "-c", child],
-                         values=["ONE-TIME-OTP-123456"])
-            after = sorted(p.name for p in td.iterdir())
-            assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
-            assert b"ONE-TIME-OTP" not in cp.stdout and b"ONE-TIME-OTP" not in cp.stderr
-            assert before == after
-            ok("exec (one-time): value reaches the child via env, not argv, not printed, not saved")
-
-            cp = run_cli(["exec", "--label", "exit code test", "--", sys.executable, "-c", "import sys; sys.exit(7)"],
-                         values=["does-not-matter"])
-            assert cp.returncode == 7
-            ok("exec: propagates the child exit code")
-
-            child2 = ("import os,sys; "
-                      "ok = os.environ.get('VK_SECRET')=='VK-CAPTURE-SECRET-2026' and os.environ.get('VK_USER')=='demo-user'; "
-                      "print('user', os.environ.get('VK_USER')); sys.exit(0 if ok else 9)")
-            cp = run_cli(["exec", "--label", "use stored credential", "--from", str(cap_out),
-                          "--secret-env", "VK_SECRET", "--user-env", "VK_USER", "--", sys.executable, "-c", child2],
-                         pass_pw=PW)
-            assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
-            assert b"VK-CAPTURE-SECRET-2026" not in cp.stdout and b"VK-CAPTURE-SECRET-2026" not in cp.stderr
-            ok("exec (--from): stored record is unlocked by dialog password and injected via env only")
-
-            orig_ask = vk._tk_ask
-            try:
-                vk._tk_ask = lambda title, prompt, hidden=True: None
-                rc = vk.cmd_exec(SimpleNamespace(label="cancelled one-time", from_file=None, ask_username=False,
-                                                 secret_env="VAULTKIT_SECRET", user_env=None, pass_fd=None,
-                                                 values_fd=None, command=["--", sys.executable, "-c", "print('NO')"]))
-            finally:
-                vk._tk_ask = orig_ask
-            assert rc == 130
-            ok("exec: cancelled dialog returns 130 and does not start the command")
-
-            expect_error("exec: invalid --secret-env is rejected", vk.VaultKitError,
-                         lambda: vk.cmd_exec(SimpleNamespace(label="bad env", from_file=None, ask_username=False,
-                                                             secret_env="BAD-NAME", user_env=None, pass_fd=None,
-                                                             values_fd=None, command=["--", "true"])))
+            vk.dialog_ask = lambda *a, **k: None
+            rc = vk.cmd_exec(SimpleNamespace(label="cancelled one-time", from_file=None, ask_username=False,
+                                             secret_env="VAULTKIT_SECRET", user_env=None, pass_fd=None,
+                                             values_fd=None, command=["--", sys.executable, "-c", "print('NO')"]))
         finally:
-            vk.gui_new_password, vk._tk_ask = orig_new, orig_ask
+            vk.dialog_ask = orig_dialog
+        assert rc == 130
+        ok("exec: cancelled dialog returns 130 and does not start the command")
 
-    print("== macOS dialog cancel semantics (regression: macOS 27 may return 'Cancel' button without -128) ==")
-    assert "button returned" in vk._OSA_ASK_HIDDEN and "button returned" in vk._OSA_ASK_VISIBLE
-    ok("dialog scripts inspect 'button returned' as well as the legacy -128 error")
+        expect_error("exec: invalid --secret-env is rejected", vk.VaultKitError,
+                     lambda: vk.cmd_exec(SimpleNamespace(label="bad env", from_file=None, ask_username=False,
+                                                         secret_env="BAD-NAME", user_env=None, pass_fd=None,
+                                                         values_fd=None, command=["--", "true"])))
 
+    print("== osascript wrapper protocol ==")
     class _CP:
-        def __init__(self, out):
-            self.returncode, self.stdout, self.stderr = 0, out, ""
+        def __init__(self, out, rc=0, err=""):
+            self.returncode, self.stdout, self.stderr = rc, out, err
 
+    seen = {}
     orig_sub = vk.subprocess.run
+
+    def _fake(out, rc=0):
+        def run(cmd, **kw):
+            seen["cmd"] = cmd
+            return _CP(out, rc)
+        return run
+
     try:
-        vk.subprocess.run = lambda *a, **k: _CP("__VAULTKIT_CANCEL__\n")
-        assert vk._osascript_ask("t", "p", True) is None
-        vk.subprocess.run = lambda *a, **k: _CP("\n")
+        vk.subprocess.run = _fake("__VAULTKIT_CANCEL__\n")
+        assert vk._osascript_ask("t", "p", True, timeout=5) is None
+        assert "button returned" in seen["cmd"][2] and "giving up after 5" in seen["cmd"][2]
+        assert "with hidden answer" in seen["cmd"][2]
+        vk.subprocess.run = _fake("__VAULTKIT_TIMEOUT__\n")
+        expect_error("timeout sentinel raises DialogTimeout", vk.DialogTimeout,
+                     lambda: vk._osascript_ask("t", "p", True, timeout=5))
+        vk.subprocess.run = _fake("\n")
         assert vk._osascript_ask("t", "p", True) == ""
-        vk.subprocess.run = lambda *a, **k: _CP("typed-value\n")
+        vk.subprocess.run = _fake("typed-value\n")
         assert vk._osascript_ask("t", "p", True) == "typed-value"
+        assert "giving up after" not in seen["cmd"][2]
+        vk.subprocess.run = _fake("__VAULTKIT_CANCEL__\n")
+        assert vk._osascript_confirm("t", "p", "Save", timeout=0) is False
+        vk.subprocess.run = _fake("Save\n")
+        assert vk._osascript_confirm("t", "p", "Save", timeout=0) is True
+        assert 'buttons {"Cancel", b}' in seen["cmd"][2] and seen["cmd"][5] == "Save"
+        vk.subprocess.run = _fake("__VAULTKIT_TIMEOUT__\n")
+        expect_error("confirm timeout sentinel raises DialogTimeout", vk.DialogTimeout,
+                     lambda: vk._osascript_confirm("t", "p", "Save", timeout=2))
     finally:
         vk.subprocess.run = orig_sub
-    ok("osascript wrapper: cancel sentinel -> None, empty OK -> '', typed value preserved")
+    ok("osascript ask: cancel/timeout/empty/typed mapped; scripts check button returned + giving up")
+    ok("osascript confirm: Cancel -> False, OK -> True, timeout raises")
+
+    if os.name != "nt":
+        print("== fake osascript: capture wizard (steps, retry, confirmation, cancel, timeout) ==")
+        with tempfile.TemporaryDirectory() as tdd:
+            td = Path(tdd)
+            fbin = td / "fakebin"
+            fbin.mkdir()
+            fake = fbin / "osascript"
+            fake.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "args = sys.argv[1:]\n"
+                "title = args[2] if len(args) > 2 else ''\n"
+                "prompt = args[3] if len(args) > 3 else ''\n"
+                "extra = args[4] if len(args) > 4 else ''\n"
+                "with open(os.environ['VK_FAKE_LOG'], 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps({'title': title, 'prompt': prompt, 'extra': extra}, ensure_ascii=False) + '\\n')\n"
+                "qpath = os.environ['VK_FAKE_QUEUE']\n"
+                "q = json.load(open(qpath, encoding='utf-8'))\n"
+                "resp = q.pop(0)\n"
+                "json.dump(q, open(qpath, 'w', encoding='utf-8'))\n"
+                "if resp is None: print('__VAULTKIT_CANCEL__')\n"
+                "elif resp == '__VAULTKIT_TIMEOUT__': print('__VAULTKIT_TIMEOUT__')\n"
+                "else: print(resp)\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake, 0o755)
+
+            def env_for(queue):
+                qf = td / "queue.json"
+                lf = td / "log.jsonl"
+                qf.write_text(json.dumps(queue), encoding="utf-8")
+                if lf.exists():
+                    lf.unlink()
+                e = dict(os.environ)
+                e["PATH"] = str(fbin) + os.pathsep + e.get("PATH", "")
+                e["VK_FAKE_QUEUE"] = str(qf)
+                e["VK_FAKE_LOG"] = str(lf)
+                return e, lf
+
+            def read_log(lf):
+                return [json.loads(x) for x in lf.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+            # W1: happy path -- 4 steps, requester + hint, confirm page, JSON summary
+            out1 = td / "CRED-VKFAKE-01.vk"
+            env, lf = env_for(["alice", "VK-WIZARD-SECRET", PW, PW, "Save"])
+            cp = run_cli(["capture", "--id", "CRED-VKFAKE-01", "-o", str(out1), "--system", "Example",
+                          "--kind", "password", "--ask-username", "--requester", "demo-agent",
+                          "--hint", "looks like ghp_...", "--timeout", "60", "--json"], env=env)
+            assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
+            obj = json.loads(cp.stdout.decode("utf-8"))
+            assert obj["username"] == "alice" and "VK-WIZARD-SECRET" not in cp.stdout.decode("utf-8")
+            rec = json.loads(vk.decrypt_envelope(vk.parse_envelope(out1.read_text(encoding="utf-8")), PW))
+            assert rec["secret"] == "VK-WIZARD-SECRET" and rec["username"] == "alice"
+            log = read_log(lf)
+            assert [x["title"] for x in log] == [
+                "VaultKit · Capture — Step 1/4", "VaultKit · Capture — Step 2/4",
+                "VaultKit · Encrypt — Step 3/4", "VaultKit · Encrypt — Step 3/4",
+                "VaultKit · Confirm — Step 4/4"], [x["title"] for x in log]
+            assert "Requested by: demo-agent" in log[0]["prompt"]
+            assert "looks like ghp_..." in log[1]["prompt"]
+            assert "Save this credential?" in log[4]["prompt"] and "hidden, 16 characters" in log[4]["prompt"]
+            assert log[4]["extra"] == "Save"
+            ok("capture wizard: steps 1/4..4/4, requester+hint shown, values first, confirm page last")
+
+            # W2: retries -- empty secret, short password, mismatching confirmation
+            out2 = td / "CRED-VKFAKE-02.vk"
+            env, lf = env_for(["bob", "", "VK-RETRY-1", "short", "good-pass-123", "different-456",
+                               "good-pass-123", "good-pass-123", "Save"])
+            cp = run_cli(["capture", "--id", "CRED-VKFAKE-02", "-o", str(out2), "--ask-username"],
+                         env=env)
+            assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
+            rec = json.loads(vk.decrypt_envelope(vk.parse_envelope(out2.read_text(encoding="utf-8")), "good-pass-123"))
+            assert rec["secret"] == "VK-RETRY-1" and rec["username"] == "bob"
+            log = read_log(lf)
+            assert "was empty" in log[2]["prompt"] and "shorter than 8" in log[4]["prompt"]
+            assert "did not match" in log[6]["prompt"]
+            ok("capture wizard: empty secret / short password / mismatch re-open the dialog with the reason")
+
+            # W3: cancel on the confirmation page -> 130, nothing written
+            out3 = td / "CRED-VKFAKE-03.vk"
+            env, lf = env_for(["carl", "VK-CANCEL-1", PW, PW, None])
+            cp = run_cli(["capture", "--id", "CRED-VKFAKE-03", "-o", str(out3), "--ask-username"], env=env)
+            assert cp.returncode == 130 and not out3.exists()
+            assert b"Cancelled." in cp.stderr
+            ok("capture wizard: Cancel on the confirmation page returns 130 and writes nothing")
+
+            # W4: timeout while asking for the secret -> 4, nothing written
+            out4 = td / "CRED-VKFAKE-04.vk"
+            env, lf = env_for(["dana", "__VAULTKIT_TIMEOUT__"])
+            cp = run_cli(["capture", "--id", "CRED-VKFAKE-04", "-o", str(out4), "--ask-username",
+                          "--timeout", "7"], env=env)
+            assert cp.returncode == 4 and not out4.exists()
+            assert b"timed out" in cp.stderr
+            ok("capture wizard: dialog timeout exits 4, mentions the timeout, writes nothing")
+
+            # W5: unlock -- wrong password re-prompts with an attempt notice; 3 wrong -> 2; cancel -> 130
+            env, lf = env_for(["wrong-pw-1", PW])
+            cp = run_cli(["unseal", str(out1), "--requester", "wizard-test"], env=env)
+            assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
+            assert json.loads(cp.stdout.decode("utf-8"))["secret"] == "VK-WIZARD-SECRET"
+            log = read_log(lf)
+            assert len(log) == 2 and "Wrong password (attempt 1 of 3)" in log[1]["prompt"]
+            assert "Requested by: wizard-test" in log[0]["prompt"]
+            ok("unlock dialog: wrong password re-prompts with attempt notice, then succeeds")
+
+            env, lf = env_for(["bad-1", "bad-2", "bad-3"])
+            cp = run_cli(["unseal", str(out1)], env=env)
+            assert cp.returncode == 2 and cp.stdout == b"" and len(read_log(lf)) == 3
+            ok("unlock dialog: three wrong passwords exit 2 with no stdout")
+
+            env, lf = env_for([None])
+            cp = run_cli(["unseal", str(out1)], env=env)
+            assert cp.returncode == 130
+            ok("unlock dialog: Cancel exits 130")
+
+            # W6: exec one-time wizard -- steps, requester, hint, env-only injection
+            env, lf = env_for(["otpuser", "OTP-777"])
+            child = ("import os, sys; "
+                     "sys.exit(0 if os.environ.get('VK_U')=='otpuser' and os.environ.get('VK_S')=='OTP-777' else 9)")
+            cp = run_cli(["exec", "--label", "SSH OTP for server X", "--ask-username", "--user-env", "VK_U",
+                          "--secret-env", "VK_S", "--requester", "demo-agent", "--hint", "6 digits",
+                          "--timeout", "30", "--", sys.executable, "-c", child], env=env)
+            assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
+            assert b"OTP-777" not in cp.stdout and b"OTP-777" not in cp.stderr
+            log = read_log(lf)
+            assert [x["title"] for x in log] == ["VaultKit · One-time input — Step 1/2",
+                                                 "VaultKit · One-time input — Step 2/2"]
+            assert "SSH OTP for server X" in log[0]["prompt"] and "Requested by: demo-agent" in log[0]["prompt"]
+            assert "6 digits" in log[1]["prompt"] and "VK_S" in log[1]["prompt"] and "NOT saved" in log[1]["prompt"]
+            ok("exec wizard: 2 steps with label/requester/hint; value reaches child via env, not printed")
+
+            env, lf = env_for([None])
+            cp = run_cli(["exec", "--label", "x", "--", sys.executable, "-c", "print('NO')"], env=env)
+            assert cp.returncode == 130 and b"NO" not in cp.stdout
+            env, lf = env_for(["__VAULTKIT_TIMEOUT__"])
+            cp = run_cli(["exec", "--label", "x", "--timeout", "3", "--", sys.executable, "-c", "print('NO')"],
+                         env=env)
+            assert cp.returncode == 4 and b"NO" not in cp.stdout
+            ok("exec wizard: Cancel -> 130, timeout -> 4, and the command never starts")
 
     print(f"\nAll passed: {len(PASSED)} checks")
     return 0

@@ -84,22 +84,27 @@ python3 vaultkit.py seal   <plaintext-file> -o <ciphertext-file> --id <CRED-ID>
 python3 vaultkit.py unseal <ciphertext-file | ->
 python3 vaultkit.py info   <ciphertext-file | ->
 python3 vaultkit.py capture --id <CRED-ID> -o <ciphertext-file> [--system S] [--kind K] [--ask-username] [--username U] [--url U] [--scope S] [--note N]
-python3 vaultkit.py exec   --label "<what for>" [--from <ciphertext-file>] [--ask-username] [--secret-env NAME] [--user-env NAME] -- <command...>
+                            [--requester NAME] [--hint TEXT] [--timeout SEC] [--json]
+python3 vaultkit.py exec   --label "<what for>" [--from <ciphertext-file>] [--ask-username] [--secret-env NAME] [--user-env NAME]
+                            [--requester NAME] [--hint TEXT] [--timeout SEC] -- <command...>
 python3 vaultkit.py version
 ```
 
 - `seal` prompts for a password twice, derives a key with scrypt, and writes an ASCII ciphertext file (mode 600). It refuses to overwrite an existing file.
 - `unseal` prompts for the password, decrypts, and writes the plaintext record to stdout. Use `-` to read the ciphertext from stdin.
 - `info` prints the non-secret envelope header (credential id, KDF parameters, created time).
-- `capture` collects a reusable credential through native dialogs (secret input is masked), seals it in memory and writes the ciphertext only. Stdout prints the id, kind, a short fingerprint and the path -- never the value.
-- `exec` runs a command with the secret in its environment (`VAULTKIT_SECRET`, or `--secret-env`). Without `--from` the human types a one-time value in a dialog and nothing is saved; with `--from` a stored record is decrypted in memory and injected (plus `username` into `--user-env`). Values are never placed in argv or printed by VaultKit.
+- `capture` collects a reusable credential through a small dialog wizard: step-numbered prompts ask for the values first (username if `--ask-username`, then the masked secret), then the master password twice, then show a summary page (cred_id, system, username, secret length only, ciphertext fingerprint) with Save / Cancel before anything is written. Invalid input (empty secret, password under 8 characters, passwords differ) re-opens the dialog with the reason instead of ending the command. `--requester` shows who is asking and `--hint` shows the expected format in the dialogs. Stdout prints the id, kind, username, a short fingerprint and the path -- never the value; `--json` prints the same as one JSON object.
+- `exec` runs a command with the secret in its environment (`VAULTKIT_SECRET`, or `--secret-env`). Without `--from` the human types a one-time value in a dialog and nothing is saved; with `--from` a stored record is decrypted in memory and injected (plus `username` into `--user-env`); a wrong password re-opens the dialog with an attempt notice (3 attempts). Values are never placed in argv or printed by VaultKit.
+- `--timeout SEC` (default 300, 0 disables) closes any dialog that is not answered in time; the command then exits with code `4` and nothing is saved.
 - The `--id` given to `seal` is bound to the ciphertext as authenticated data: decrypting with a different id or a modified envelope fails.
 
-Exit codes: `0` success, `1` usage/format error, `2` wrong password or modified ciphertext, `130` cancelled by the user.
+Exit codes: `0` success, `1` usage/format error, `2` wrong password or modified ciphertext, `4` dialog timed out, `130` cancelled by the user (or Save not clicked).
 
 ### Password input
 
 The password is read only from the dialog (macOS `osascript`, elsewhere tkinter). There is no `--password` flag, and no password is written to disk or logs. `--pass-fd` exists only for automated tests and integration; it is hidden from `--help`.
+
+Every dialog has an optional timeout (`--timeout`, default 300 seconds) and shows `--requester` lines when supplied. On macOS a Cancel click is recognised both as AppleScript error -128 (older systems) and as `button returned` = "Cancel" (macOS 27+).
 
 ## Ciphertext format
 
