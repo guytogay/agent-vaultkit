@@ -56,7 +56,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 ARMOR_BEGIN = "-----BEGIN VAULTKIT MESSAGE-----"
 ARMOR_END = "-----END VAULTKIT MESSAGE-----"
 MAX_INPUT = 2 * 1024 * 1024  # 2 MiB
@@ -480,8 +480,10 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
 
         body = tk.Frame(root, bg=bg, padx=20, pady=16)
         body.pack(fill="both", expand=True)
+        label_font = _font(13)
+        prompt = _fit_path_lines(prompt, label_font.measure, 446)
         tk.Label(body, text=prompt, justify="left", anchor="w", bg=bg, fg=fg,
-                 wraplength=450, font=_font(13)).pack(fill="x")
+                 wraplength=450, font=label_font).pack(fill="x")
 
         ent = None
         if has_entry:
@@ -629,6 +631,34 @@ def _short_path(p: str, limit: int = 46) -> str:
     keep = limit - 1
     head = keep // 3
     return p[:head] + "…" + p[-(keep - head):]
+
+
+def _fit_path_lines(prompt: str, measure, max_px: int) -> str:
+    """Keep a path value on the same line as its 'file' / 'folder' label.
+
+    measure(text) returns the pixel width in the dialog font. When a whole line is
+    wider than max_px, widen the middle ellipsis (trimming near the ellipsis, so the
+    start and the end of the path survive) until the line fits -- a soft wrap would
+    push the value onto the next line and drop its indentation.
+    """
+    tags = ("  file    : ", "  folder  : ")
+    out = []
+    for line in prompt.split("\n"):
+        for tag in tags:
+            if line.startswith(tag) and measure(line) > max_px:
+                head, body = tag, line[len(tag):]
+                a, sep, b = body.partition("…")
+                if not sep:
+                    a, b = body, ""
+                while (a or b) and measure(head + a + "…" + b) > max_px:
+                    if len(a) >= len(b):
+                        a = a[:-1]
+                    else:
+                        b = b[1:]
+                line = head + a + "…" + b
+                break
+        out.append(line)
+    return "\n".join(out)
 
 
 def ask_new_password(requester: str = "", timeout: int = 0, step: int = 0, total: int = 0):

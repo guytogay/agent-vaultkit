@@ -140,6 +140,14 @@ def main():
     assert vk._short_path("short.vk") == "short.vk"
     ok("confirm-page paths are middle-shortened to one line; short names untouched")
 
+    fake_measure = lambda s: 8 * len(s)  # noqa: E731  (8 px per char stands in for a dialog font)
+    tight = vk._fit_path_lines("  folder  : " + sp, fake_measure, 446)
+    assert tight.startswith("  folder  : ") and tight.endswith(".vk"), tight
+    assert "…" in tight and fake_measure(tight) <= 446 and "\n" not in tight, tight
+    unchanged = "  folder  : short/dir"
+    assert vk._fit_path_lines(unchanged, fake_measure, 446) == unchanged
+    ok("confirm-page path lines are pixel-fitted: label + value stay on one line")
+
     print("== text-container formats ==")
     wrapped = "Some notes\n\n```\n" + vk.encrypt_bytes(CFID, PW, PLAIN) + "```\nEnd\n"
     assert vk.decrypt_envelope(vk.parse_envelope(wrapped), PW) == PLAIN
