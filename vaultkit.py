@@ -56,12 +56,30 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 ARMOR_BEGIN = "-----BEGIN VAULTKIT MESSAGE-----"
 ARMOR_END = "-----END VAULTKIT MESSAGE-----"
 MAX_INPUT = 2 * 1024 * 1024  # 2 MiB
 SCRYPT_N, SCRYPT_R, SCRYPT_P, DK_LEN = 32768, 8, 1, 32
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+
+# 64x64 PNG (blue rounded square with a white padlock) used as the dialog window icon,
+# so Tk's default feather does not show up in the title bar / taskbar.
+_ICON_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAACU0lEQVR42u2brVLEMBDHT/MGvAHy"
+    "HLYOW4Wu4RF4g3OIipM4cMhzqM5JFOBwPYeMRC75zwFzc5OkJd1tk97uzM502uZjf002mzRZLFRU"
+    "esvZigqrtdXGqrFKiaj5qRPqVkgYXlltEzK4S1HXisPwpdXXjAw/VtR9GWt8mVgzH9I9yhjjaWZa"
+    "/qfZmxkCML26Q+Z9vtMn9PH2NHOtQgDaEwDQhoIcOhEtXABq6YIv1kSrLdF2R2S+6E9wjXt4hndG"
+    "AFC7ADRSBV7e7w3sK3gXaQQBNC4AIkMfvmqsIK3UkOgCwF7Q4xsNFuQhUTdxABzGS0IQBXD9FDYI"
+    "Tm/zsW/iUFwfOkWXIM8sAJzf+Y3B/dtnf1o8C6VF3skDgBE+A/p4drzjgxCClwyAnXFX/uqhfx54"
+    "1yXIO2kACGK4nJjPiXIFSiIAfM4vxoFx5jUaAF/QE+O8kEYyOBoVQGx+CiA3AL5+ywkgaR/gGwU4"
+    "ASQ9CvjiAC4AyccBvkiQC0AWkaBrLsABIJu5gMsZcgBIfjYI57R+IXr/JDFB3iiDwxGyArjZdM/n"
+    "OQVlocwkAKAiU8kQCCwA0BTH/PKulhDbHVgAoD9OLajDZABiHR7SHS6Q4HpIXpMBiG22rvE8tJbY"
+    "JVkBCDXZ2C6VFYDQdDb2L5K2APUBGQH49dyH4zeuh4TQ2QE4/k/g+w+gABTAjAFwigJgAmDGmgtw"
+    "L5JwbZFpTmg22LBsk8t4PaBm2yiZ6YpQwbpVNrM1wVZks3RGq8KVbpfXAxN6ZEYPTemxOT04qUdn"
+    "VVSsfAMMK46Y43+86AAAAABJRU5ErkJggg=="
+)
+
 
 
 class VaultKitError(Exception):
@@ -384,6 +402,16 @@ def _draw_eye(canvas, masked: bool, color: str = "#6e6e73"):
         canvas.create_line(4, 19, 20, 5, fill=color, width=1.6)
 
 
+def _set_window_icon(root, tk):
+    """Set the dialog window icon from the embedded PNG; keep the image alive on success."""
+    try:
+        img = tk.PhotoImage(data=_ICON_PNG_B64)
+        root.iconphoto(True, img)
+        return img
+    except Exception:
+        return None
+
+
 def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "OK",
                timeout: int = 0, has_entry: bool = True):
     """Tk dialog: text field with an inline eye icon (click to show/hide), Cancel / OK buttons.
@@ -404,6 +432,7 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
     bg, fg, border, focus = "#ffffff", "#1d1d1f", "#c7c7cc", "#0a84ff"
     try:
         root.title(title)
+        _icon = _set_window_icon(root, tk)
         root.configure(bg=bg)
         root.resizable(False, False)
         try:
@@ -591,6 +620,15 @@ def _dlg_title(what: str, step: int = 0, total: int = 0) -> str:
 
 def _dlg_body(*lines: str) -> str:
     return "\n".join(x for x in lines if x)
+
+
+def _short_path(p: str, limit: int = 46) -> str:
+    """Shorten a long path / file name in the middle with an ellipsis so it stays on one line."""
+    if len(p) <= limit:
+        return p
+    keep = limit - 1
+    head = keep // 3
+    return p[:head] + "…" + p[-(keep - head):]
 
 
 def ask_new_password(requester: str = "", timeout: int = 0, step: int = 0, total: int = 0):
@@ -871,7 +909,9 @@ def cmd_capture(a) -> int:
             f"  kind    : {a.kind}",
             f"  username: {username or '(none)'}",
             f"  secret  : hidden, {len(secret)} characters",
-            f"  file    : {out}  ({len(text_bytes)} bytes, sha256:{fp})",
+            f"  file    : {_short_path(out.name)}",
+            f"  folder  : {_short_path(str(out.parent))}",
+            f"  size    : {len(text_bytes)} bytes   sha256: {fp}",
             "Cancel discards it; nothing is written.",
         )
         if not dialog_confirm(_dlg_title("Confirm", step, total), summary, ok_label="Save", timeout=timeout):

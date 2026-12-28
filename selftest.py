@@ -134,6 +134,11 @@ def main():
     ok("changed cred_id fails to decrypt (AAD binding)")
 
     expect_error("invalid cred_id is rejected", vk.VaultKitError, lambda: vk.encrypt_bytes("bad/id", PW, PLAIN))
+    long_p = "C:\\Users\\someone\\AppData\\Local\\Temp\\very_long_directory_name\\CRED-EXAMPLE-01.vk"
+    sp = vk._short_path(long_p)
+    assert len(sp) == 46 and "…" in sp and sp.startswith("C:\\") and sp.endswith("CRED-EXAMPLE-01.vk")
+    assert vk._short_path("short.vk") == "short.vk"
+    ok("confirm-page paths are middle-shortened to one line; short names untouched")
 
     print("== text-container formats ==")
     wrapped = "Some notes\n\n```\n" + vk.encrypt_bytes(CFID, PW, PLAIN) + "```\nEnd\n"
@@ -379,6 +384,8 @@ def main():
             assert "Requested by: demo-agent" in log[0]["prompt"]
             assert "looks like ghp_..." in log[1]["prompt"]
             assert "Save this credential?" in log[4]["prompt"] and "hidden, 16 characters" in log[4]["prompt"]
+            assert "  file    : CRED-VKFAKE-01.vk" in log[4]["prompt"]
+            assert "  folder  : " in log[4]["prompt"] and "sha256: " in log[4]["prompt"]
             assert log[4]["extra"] == "Save"
             ok("capture wizard: steps 1/4..4/4, requester+hint shown, values first, confirm page last")
 
@@ -483,6 +490,7 @@ def main():
                         walk(c)
 
                 walk(self)
+                seen_ui["icon"] = vk._set_window_icon(self, tk) is not None
                 ent, cv = entries[0], canvases[0]
                 assert ent.cget("show") == "•"
                 ent.insert(0, "abc123")
@@ -537,7 +545,8 @@ def main():
         assert val == long_key and seen_ui.get("revealed") and seen_ui.get("masked_again"), (val, seen_ui)
         assert seen_ui.get("paste_event") and seen_ui.get("paste_menu"), seen_ui
         assert seen_ui.get("menu_labels")[:5] == ["Cut", "Copy", "Paste", None, "Select All"], seen_ui
-        ok("Tk dialog: eye icon toggles masking; Ctrl/Cmd+V paste and right-click menu Paste both work")
+        assert seen_ui.get("icon"), seen_ui
+        ok("Tk dialog: lock window icon set; eye toggles masking; Ctrl/Cmd+V and right-click Paste work")
 
     print(f"\nAll passed: {len(PASSED)} checks")
     return 0
