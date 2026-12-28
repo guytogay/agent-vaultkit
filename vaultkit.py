@@ -9,7 +9,16 @@ Commands:
   python3 vaultkit.py seal   <plaintext-file> -o <ciphertext-file> --id <CRED-ID>
   python3 vaultkit.py unseal <ciphertext-file|-> [--pass-fd N]
   python3 vaultkit.py info   <ciphertext-file|->
+  python3 vaultkit.py capture --id <CRED-ID> -o <ciphertext-file> [--system S] [--kind K] [--ask-username] [--username U]
+  python3 vaultkit.py exec   --label "<what for>" [--from <ciphertext-file>] [--ask-username] [--secret-env NAME] [--user-env NAME] -- <command...>
   python3 vaultkit.py version
+
+  capture: the human types the secret into the dialog; it is sealed immediately, never
+           printed, never written as plaintext (for reusable credentials).
+  exec:    inject a secret into a child process environment (never argv, never printed).
+           Without --from, the human types a one-time value in the dialog and nothing is
+           saved (OTP / verification code / ad-hoc token). With --from, a stored record
+           is decrypted after the master-password dialog and injected the same way.
 
 Notes:
   - Ciphertext is ASCII text (BEGIN/END markers around a Base64 JSON envelope).
@@ -32,7 +41,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 ARMOR_BEGIN = "-----BEGIN VAULTKIT MESSAGE-----"
 ARMOR_END = "-----END VAULTKIT MESSAGE-----"
 MAX_INPUT = 2 * 1024 * 1024  # 2 MiB
@@ -188,7 +197,7 @@ def envelope_info(env: dict) -> dict:
 
 # ── Password input (dialog only; never a CLI flag) ─────────────────────
 
-_OSA_ASK = """
+_OSA_ASK_HIDDEN = """
 on run argv
   set t to item 1 of argv
   set p to item 2 of argv
@@ -201,14 +210,27 @@ on run argv
 end run
 """
 
+_OSA_ASK_VISIBLE = """
+on run argv
+  set t to item 1 of argv
+  set p to item 2 of argv
+  try
+  set r to display dialog p with title t default answer "" buttons {"Cancel", "OK"} default button "OK" with icon caution
+    return text returned of r
+  on error number -128
+    return "__VAULTKIT_CANCEL__"
+  end try
+end run
+"""
 
-def _osascript_ask(title: str, prompt: str):
+
+def _osascript_ask(title: str, prompt: str, hidden: bool = True):
     """Native macOS dialog (no Tk/Tcl needed); returns None on cancel."""
     try:
-        cp = subprocess.run(["osascript", "-e", _OSA_ASK, title, prompt],
+        cp = subprocess.run(["osascript", "-e", _OSA_ASK_HIDDEN if hidden else _OSA_ASK_VISIBLE, title, prompt],
                             capture_output=True, text=True)
     except FileNotFoundError as exc:
-        raise VaultKitError("osascript not found; cannot show the password dialog") from exc
+        raise VaultKitError("osascript not found; cannot show the dialog") from exc
     if cp.returncode != 0:
         raise VaultKitError("dialog failed: " + (cp.stderr.strip()[:200] or "unknown error"))
     out = cp.stdout[:-1] if cp.stdout.endswith("\n") else cp.stdout
@@ -217,10 +239,10 @@ def _osascript_ask(title: str, prompt: str):
     return out
 
 
-def _tk_ask(title: str, prompt: str):
-    """Use the native macOS dialog on Darwin, Tk masked input elsewhere. Returns None on cancel."""
+def _tk_ask(title: str, prompt: str, hidden: bool = True):
+    """Use the native macOS dialog on Darwin, Tk dialog elsewhere. Returns None on cancel."""
     if sys.platform == "darwin":
-        return _osascript_ask(title, prompt)
+        return _osascript_ask(title, prompt, hidden=hidden)
     try:
         import tkinter as tk
         from tkinter import simpledialog
@@ -235,7 +257,7 @@ def _tk_ask(title: str, prompt: str):
         except Exception:
             pass
         root.update()
-        return simpledialog.askstring(title, prompt, show="*", parent=root)
+        return simpledialog.askstring(title, prompt, show="*" if hidden else None, parent=root)
     finally:
         try:
             root.destroy()
@@ -271,6 +293,22 @@ def _read_pfd(fd: int) -> str:
     if not line:
         raise VaultKitError("--pass-fd did not yield a password line")
     return line.rstrip("\r\n")
+
+
+def _read_values_fd(fd: int, count: int) -> list[str]:
+    """Read COUNT lines from a test-only pipe (never used interactively)."""
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8", closefd=True) as f:
+            raw = f.read()
+    except OSError as exc:
+        raise VaultKitError(f"failed to read --values-fd: {exc}") from exc
+    lines = raw.splitlines()
+    if len(lines) < count:
+        raise VaultKitError(f"--values-fd did not yield enough lines (need {count})")
+    return lines[:count]
+
+
+ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 # ── File IO ─────────────────────────────────────────────────────────────
@@ -340,6 +378,142 @@ def cmd_unseal(a) -> int:
     return 0
 
 
+def cmd_capture(a) -> int:
+    """Ask the human for a reusable credential in dialogs and seal it at once."""
+    out = Path(a.out)
+    if out.exists():
+        raise VaultKitError(f"target already exists, refusing to overwrite: {out} (rename or move it first)")
+    if a.pass_fd is not None:
+        pw = _read_pfd(a.pass_fd)
+    else:
+        pw = gui_new_password(a.id)
+        if pw is None:
+            print("Cancelled.", file=sys.stderr)
+            return 130
+    username = a.username or None
+    need_user = bool(a.ask_username) and username is None
+    where = f" ({a.system})" if a.system else ""
+    if a.values_fd is not None:
+        vals = _read_values_fd(a.values_fd, (1 if need_user else 0) + 1)
+        if need_user:
+            username, secret = vals[0], vals[-1]
+        else:
+            secret = vals[0]
+    else:
+        if need_user:
+            username = _tk_ask("VaultKit · Capture",
+                               f"Enter username for {a.id}{where}. It will be stored in the sealed record:",
+                               hidden=False)
+            if username is None:
+                print("Cancelled.", file=sys.stderr)
+                return 130
+        secret = _tk_ask("VaultKit · Capture",
+                         f"Enter secret for {a.id}{where}. It is sealed immediately and never printed:",
+                         hidden=True)
+        if secret is None:
+            print("Cancelled.", file=sys.stderr)
+            return 130
+    if not secret:
+        raise VaultKitError("secret is empty; nothing captured")
+    rec: dict = {"cred_id": a.id}
+    if a.system:
+        rec["system"] = a.system
+    if a.kind:
+        rec["kind"] = a.kind
+    if username:
+        rec["username"] = username
+    rec["secret"] = secret
+    for k in ("url", "scope", "note"):
+        v = getattr(a, k, None)
+        if v:
+            rec[k] = v
+    rec["updated"] = _now_iso()
+    text = encrypt_bytes(a.id, pw, json.dumps(rec, ensure_ascii=False, indent=2).encode("utf-8"))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(out, "x", encoding="utf-8") as f:
+            f.write(text)
+    except FileExistsError as exc:
+        raise VaultKitError(f"target already exists, refusing to overwrite: {out}") from exc
+    try:
+        os.chmod(out, 0o600)
+    except OSError:
+        pass
+    fp = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    print(f"Captured -> {out}  (cred_id={a.id}, kind={a.kind}, sha256:{fp}, {len(text.encode('utf-8'))} bytes)")
+    print("The secret was typed in the dialog; no plaintext file was created. Keep the ciphertext where your workflow stores credentials.")
+    return 0
+
+
+def cmd_exec(a) -> int:
+    """Run a command with a secret injected through the environment (never argv)."""
+    cmd = list(a.command or [])
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        raise VaultKitError("exec needs a command after --")
+    senv = a.secret_env or "VAULTKIT_SECRET"
+    if not ENV_NAME_RE.match(senv):
+        raise VaultKitError(f"invalid --secret-env name: {senv!r}")
+    if a.user_env and not ENV_NAME_RE.match(a.user_env):
+        raise VaultKitError(f"invalid --user-env name: {a.user_env!r}")
+    username = None
+    if a.from_file:
+        env_obj = parse_envelope(_read_cipher_text(a.from_file))
+        if a.pass_fd is not None:
+            pw = _read_pfd(a.pass_fd)
+        else:
+            pw = gui_unlock_password(env_obj["cred_id"])
+            if pw is None:
+                print("Cancelled.", file=sys.stderr)
+                return 130
+        try:
+            rec = json.loads(decrypt_envelope(env_obj, pw).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise VaultKitError("decrypted record is not valid JSON") from exc
+        secret = rec.get("secret") if isinstance(rec, dict) else None
+        username = rec.get("username") if isinstance(rec, dict) else None
+        if not isinstance(secret, str) or not secret:
+            raise VaultKitError("decrypted record has no usable 'secret' field")
+    else:
+        need_user = bool(a.user_env) and bool(a.ask_username)
+        if a.values_fd is not None:
+            vals = _read_values_fd(a.values_fd, (1 if need_user else 0) + 1)
+            if need_user:
+                username, secret = vals[0], vals[-1]
+            else:
+                secret = vals[0]
+        else:
+            if need_user:
+                username = _tk_ask("VaultKit · One-time input",
+                                   f"{a.label}\nEnter username. NOT saved; used only by the launched command.",
+                                   hidden=False)
+                if username is None:
+                    print("Cancelled.", file=sys.stderr)
+                    return 130
+            secret = _tk_ask("VaultKit · One-time input",
+                             f"{a.label}\nEnter the one-time value / secret. NOT saved; passed only to the launched "
+                             f"command as ${senv}. Do not paste this into chat.",
+                             hidden=True)
+            if secret is None:
+                print("Cancelled.", file=sys.stderr)
+                return 130
+        if not secret:
+            raise VaultKitError("secret is empty; command not started")
+    child_env = os.environ.copy()
+    child_env[senv] = secret
+    if a.user_env:
+        if not username:
+            raise VaultKitError(f"--user-env {a.user_env} needs a username (use --ask-username, --from a record with username, or --username)")
+        child_env[a.user_env] = username
+    print(f"vaultkit: running command with secret in ${senv} (value not printed)", file=sys.stderr)
+    try:
+        cp = subprocess.run(cmd, env=child_env)
+    except FileNotFoundError as exc:
+        raise VaultKitError(f"command not found: {cmd[0]}") from exc
+    return cp.returncode if cp.returncode >= 0 else 128 - cp.returncode
+
+
 def cmd_info(a) -> int:
     env = parse_envelope(_read_cipher_text(a.cipher))
     print(json.dumps(envelope_info(env), ensure_ascii=False, indent=2))
@@ -366,6 +540,31 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("info", help="show ciphertext header only (no password)")
     p.add_argument("cipher", help="ciphertext file; '-' reads from stdin")
     p.set_defaults(func=cmd_info)
+
+    p = sub.add_parser("capture", help="seal a credential typed by the human in the dialog (no plaintext file, never printed)")
+    p.add_argument("--id", required=True, help="credential id, e.g. CRED-EXAMPLE-01")
+    p.add_argument("-o", "--out", required=True, help="output ciphertext file (must not exist)")
+    p.add_argument("--system", default="", help="system / service name (non-secret metadata)")
+    p.add_argument("--kind", default="credential", help="password / api_key / token / login / credential ...")
+    p.add_argument("--username", default=None, help="username known to the caller (non-secret)")
+    p.add_argument("--ask-username", action="store_true", help="also ask the human for the username in the dialog")
+    p.add_argument("--url", default=None, help="optional non-secret metadata")
+    p.add_argument("--scope", default=None, help="optional non-secret metadata")
+    p.add_argument("--note", default=None, help="optional non-secret metadata")
+    p.add_argument("--pass-fd", type=int, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--values-fd", type=int, default=None, help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_capture)
+
+    p = sub.add_parser("exec", help="run a command with a secret injected via env (one-time dialog input, or --from stored ciphertext)")
+    p.add_argument("--label", required=True, help="what the value is for; shown in the dialog and the audit line")
+    p.add_argument("--from", dest="from_file", default=None, help="use a stored ciphertext record instead of asking for a value")
+    p.add_argument("--ask-username", action="store_true", help="also ask the human for a username (with --user-env)")
+    p.add_argument("--secret-env", default="VAULTKIT_SECRET", help="child env var that receives the secret (default VAULTKIT_SECRET)")
+    p.add_argument("--user-env", default=None, help="child env var that receives the username (optional)")
+    p.add_argument("--pass-fd", type=int, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--values-fd", type=int, default=None, help=argparse.SUPPRESS)
+    p.add_argument("command", nargs=argparse.REMAINDER, help="command to run, after --")
+    p.set_defaults(func=cmd_exec)
 
     p = sub.add_parser("version", help="show version")
     p.set_defaults(func=lambda a: (print(f"vaultkit {VERSION}"), 0)[1])

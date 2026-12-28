@@ -31,6 +31,30 @@ $ python3 vaultkit.py unseal CRED-EXAMPLE-01.vk
 $ python3 vaultkit.py info CRED-EXAMPLE-01.vk
 ```
 
+### Let the human type the secret instead of pasting it into chat
+
+Two commands keep secret values out of chat transcripts, logs and argv:
+
+```console
+# Reusable credential (password, API key, token): the human types it in dialogs,
+# VaultKit seals it straight to a ciphertext file (no plaintext file, never printed)
+$ python3 vaultkit.py capture --id CRED-EXAMPLE-02 -o CRED-EXAMPLE-02.vk \
+      --system example-service --kind api_key --ask-username
+
+# One-time value (OTP, SMS/e-mail code, magic link): typed in a dialog,
+# passed to the child process only through an environment variable, never stored
+$ python3 vaultkit.py exec --label "SSH OTP for server X" -- sh -c '... "$VAULTKIT_SECRET" ...'
+
+# Use a stored credential without reading the plaintext yourself
+$ python3 vaultkit.py exec --label "call example API" --from CRED-EXAMPLE-02.vk \
+      --secret-env API_TOKEN --user-env API_USER -- ./call-example.sh
+```
+
+**Reusable vs one-time:** store passwords, API keys, tokens, SSH passphrases and
+login pairs (`capture`). Never store OTPs, verification codes, magic links, reset
+tokens or anything single-use (`exec` without `--from`; nothing is written). The
+child command must not print the injected variable; see the security model below.
+
 `seal` does not delete the plaintext source file; delete it yourself once you have verified the ciphertext.
 
 ## What it is — and is not
@@ -59,12 +83,16 @@ Windows needs a Python build that includes tkinter (the python.org installer doe
 python3 vaultkit.py seal   <plaintext-file> -o <ciphertext-file> --id <CRED-ID>
 python3 vaultkit.py unseal <ciphertext-file | ->
 python3 vaultkit.py info   <ciphertext-file | ->
+python3 vaultkit.py capture --id <CRED-ID> -o <ciphertext-file> [--system S] [--kind K] [--ask-username] [--username U] [--url U] [--scope S] [--note N]
+python3 vaultkit.py exec   --label "<what for>" [--from <ciphertext-file>] [--ask-username] [--secret-env NAME] [--user-env NAME] -- <command...>
 python3 vaultkit.py version
 ```
 
 - `seal` prompts for a password twice, derives a key with scrypt, and writes an ASCII ciphertext file (mode 600). It refuses to overwrite an existing file.
 - `unseal` prompts for the password, decrypts, and writes the plaintext record to stdout. Use `-` to read the ciphertext from stdin.
 - `info` prints the non-secret envelope header (credential id, KDF parameters, created time).
+- `capture` collects a reusable credential through native dialogs (secret input is masked), seals it in memory and writes the ciphertext only. Stdout prints the id, kind, a short fingerprint and the path -- never the value.
+- `exec` runs a command with the secret in its environment (`VAULTKIT_SECRET`, or `--secret-env`). Without `--from` the human types a one-time value in a dialog and nothing is saved; with `--from` a stored record is decrypted in memory and injected (plus `username` into `--user-env`). Values are never placed in argv or printed by VaultKit.
 - The `--id` given to `seal` is bound to the ciphertext as authenticated data: decrypting with a different id or a modified envelope fails.
 
 Exit codes: `0` success, `1` usage/format error, `2` wrong password or modified ciphertext, `130` cancelled by the user.
@@ -93,6 +121,7 @@ The base64 payload is a JSON envelope: format version, `cred_id`, creation time,
 ## Security model and limitations
 
 - **Trust boundary:** the person at the keyboard and the machine are trusted. A hostile process running as the same user can replace the script or forge a dialog; running the original code and checking the dialog prompt (it shows the `cred_id`) is the mitigation. Compare `SHA256SUMS` if you obtained the code from an untrusted channel.
+- **Environment injection caveat:** `exec` passes the secret to the child process in its environment. The child command must not echo it or write it to logs; other processes running as the same user may be able to inspect process environments. This protects against leaking secrets into chat transcripts, agent context, command history and argv -- not against a hostile process with the same user privileges.
 - **No hardware-backed unlock yet:** Touch ID / Windows Hello are not implemented in 1.x.
 - **GUI session required:** a headless machine or CI runner cannot show the dialog; run `unseal` on a machine with a desktop session.
 - **No recovery:** if the password is lost, the ciphertext cannot be recovered.

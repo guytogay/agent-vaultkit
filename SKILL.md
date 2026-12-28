@@ -19,6 +19,52 @@ description: Use VaultKit to encrypt or decrypt credential records. Use when a t
 5. Do not modify the tool itself. Before running, verify `SHA256SUMS` from this repository.
 6. Without a graphical login session (headless or cloud), do not call `unseal`; ask the user to run it on a machine with a desktop session.
 
+## Decide: reusable credential vs one-time value (agent decides, do not ask)
+
+Before you ask the human for anything, classify the value yourself:
+
+| Value | Examples | What to do |
+|---|---|---|
+| **Reusable credential — store it** | passwords, username/password pairs, API keys, personal access tokens, SSH key passphrases, database connection strings, private-key passwords. Anything that is an account secret or will be needed again. | `capture` -> sealed record with a `CRED-...` id |
+| **One-time value — never store it** | OTP / 2FA / SMS / e-mail verification codes, magic links, password-reset tokens, captcha answers, single-use invite codes, anything that expires in minutes or is explicitly one-time | `exec` (ephemeral dialog; nothing is written) |
+
+- Do not ask "should I save this?" as a routine confirmation; decide from the table and state what you did in your summary (credential id, or "used once and not stored").
+- Never ask the human to paste a secret, password or code into chat. Run the dialog command instead.
+- If a human already pasted a secret into chat, tell them to rotate it.
+
+### Storing a reusable credential from a dialog
+
+```bash
+python3 <path-to>/vaultkit.py capture --id CRED-<SYSTEM>-NN -o <file.vk> \
+    --system "<service>" --kind <password|api_key|token|login> [--ask-username] \
+    [--url <url>] [--scope "<scope>"] [--note "<note>"]
+```
+
+- The human types the username (if `--ask-username`) and the secret into native dialogs. The secret is sealed in memory and written straight to the `.vk` ciphertext; no plaintext file is created and the secret is never printed.
+- Stdout shows only `cred_id`, `kind`, a short SHA-256 fingerprint and the output path. Report only those plus where you stored it.
+- Store/register the ciphertext in your workflow (notes, config repo, etc.) exactly as for `seal`. Do not echo the secret.
+- The dialog also asks the human for the master password (twice).
+
+### Passing a one-time value (nothing is stored)
+
+```bash
+python3 <path-to>/vaultkit.py exec --label "<what it is for>" -- <command...>
+```
+
+- The dialog says the value is NOT saved and shows your `--label` (say clearly what it is for, e.g. "SSH OTP for server X").
+- The value is placed only in the child process environment as `VAULTKIT_SECRET` (change with `--secret-env NAME`). It is never put in argv and never printed by VaultKit.
+- Reference the variable inside the command (e.g. `sh -c '... "$VAULTKIT_SECRET" ...'`), never `echo` it. When the command exits the value is gone.
+- Never run `seal` or `capture` on a one-time code.
+
+### Using a stored credential without reading it
+
+```bash
+python3 <path-to>/vaultkit.py exec --label "<what it is for>" --from <file.vk> \
+    [--user-env VAULTKIT_USER] -- <command...>
+```
+
+After the master-password dialog the record is decrypted in memory and only `secret` (and `username`, if `--user-env` is given) is injected into the child environment. Prefer this over `unseal` when the command can read environment variables, so the plaintext does not pass through your context.
+
 ## Reading a credential
 
 1. Obtain the ciphertext text from wherever it is stored (a file or a fenced code block). When it comes from stdin, pipe it to `unseal -` instead of saving a copy:
