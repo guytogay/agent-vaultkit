@@ -107,6 +107,8 @@ Exit codes: `0` success, `1` usage/format error, `2` wrong password or modified 
 
 The password is read only from the dialog (macOS `osascript`, elsewhere tkinter). There is no `--password` flag, and no password is written to disk or logs. `--pass-fd` exists only for automated tests and integration; it is hidden from `--help`.
 
+Input fields support the clipboard: Cmd/Ctrl+C / V / X / A shortcuts and a right-click menu (Cut / Copy / Paste / Select All), both while the text is masked and while it is revealed, so a long API key can be pasted straight in.
+
 Every dialog has an optional timeout (`--timeout`, default 300 seconds) and shows `--requester` lines when supplied. Dialogs are drawn as a small Tk window on all platforms (inline eye icon in masked fields); on macOS, if tkinter cannot start, the built-in AppleScript dialog is used as a fallback (a Cancel click is recognised both as AppleScript error -128 and as `button returned` = "Cancel").
 
 ## Ciphertext format

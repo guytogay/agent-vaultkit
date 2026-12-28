@@ -492,6 +492,36 @@ def main():
                 cv.event_generate("<Button-1>")
                 self.update()
                 seen_ui["masked_again"] = ent.cget("show") == "•" and ent.get() == "abc123"
+
+                # clipboard: class-level <<Paste>> works while masked
+                long_key = "PASTED-LONG-KEY-" + "x" * 40
+                self.clipboard_clear()
+                self.clipboard_append(long_key)
+                ent.delete(0, "end")
+                ent.event_generate("<<Paste>>")
+                self.update()
+                seen_ui["paste_event"] = ent.get() == long_key
+
+                # right-click menu exists on the entry and its Paste entry works
+                menus = []
+
+                def _walk_menus(w):
+                    for c in w.winfo_children():
+                        if isinstance(c, tk.Menu):
+                            menus.append(c)
+                        _walk_menus(c)
+
+                _walk_menus(self)
+                if menus:
+                    m = menus[0]
+                    labels = []
+                    for i in range(m.index("end") + 1):
+                        labels.append(m.entrycget(i, "label") if m.type(i) == "command" else None)
+                    seen_ui["menu_labels"] = labels
+                    ent.delete(0, "end")
+                    m.invoke(labels.index("Paste"))
+                    self.update()
+                    seen_ui["paste_menu"] = ent.get() == long_key
                 [b for b in buttons if b.cget("text") == "OK"][0].invoke()
 
             self.after(80, act)
@@ -503,8 +533,11 @@ def main():
             val = vk._tk_dialog("t", "prompt", hidden=True, ok_label="OK", timeout=15, has_entry=True)
         finally:
             tk.Tk.wait_window = orig_wait
-        assert val == "abc123" and seen_ui.get("revealed") and seen_ui.get("masked_again"), (val, seen_ui)
-        ok("Tk dialog: eye icon reveals and re-masks the text; OK returns the text; Cancel/close returns None")
+        long_key = "PASTED-LONG-KEY-" + "x" * 40
+        assert val == long_key and seen_ui.get("revealed") and seen_ui.get("masked_again"), (val, seen_ui)
+        assert seen_ui.get("paste_event") and seen_ui.get("paste_menu"), seen_ui
+        assert seen_ui.get("menu_labels")[:5] == ["Cut", "Copy", "Paste", None, "Select All"], seen_ui
+        ok("Tk dialog: eye icon toggles masking; Ctrl/Cmd+V paste and right-click menu Paste both work")
 
     print(f"\nAll passed: {len(PASSED)} checks")
     return 0

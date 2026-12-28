@@ -56,7 +56,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 ARMOR_BEGIN = "-----BEGIN VAULTKIT MESSAGE-----"
 ARMOR_END = "-----END VAULTKIT MESSAGE-----"
 MAX_INPUT = 2 * 1024 * 1024  # 2 MiB
@@ -463,6 +463,39 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
                            fg=fg, insertbackground=fg, font=_font(15),
                            show="•" if hidden else "")
             ent.pack(side="left", fill="x", expand=True, ipady=8, padx=(10, 0))
+
+            # Clipboard support: standard shortcuts (Cmd/Ctrl+C/V/X/A) plus a
+            # right-click menu (Cut / Copy / Paste / Select All). Tk's Entry class
+            # bindings implement <<Cut>>/<<Copy>>/<<Paste>> on every platform.
+            menu = tk.Menu(ent, tearoff=0)
+            menu.add_command(label="Cut", command=lambda: ent.event_generate("<<Cut>>"))
+            menu.add_command(label="Copy", command=lambda: ent.event_generate("<<Copy>>"))
+            menu.add_command(label="Paste", command=lambda: ent.event_generate("<<Paste>>"))
+            menu.add_separator()
+            menu.add_command(label="Select All", command=lambda: (ent.selection_range(0, "end"), ent.icursor("end")))
+
+            def _popup(event):
+                ent.focus_set()
+                try:
+                    menu.tk_popup(event.x_root, event.y_root)
+                finally:
+                    try:
+                        menu.grab_release()
+                    except Exception:
+                        pass
+                return "break"
+
+            for _seq in ("<Button-2>", "<Button-3>", "<Control-Button-1>"):
+                ent.bind(_seq, _popup)
+
+            def _select_all(event=None):
+                ent.selection_range(0, "end")
+                ent.icursor("end")
+                return "break"
+
+            ent.bind("<Control-a>", _select_all)
+            ent.bind("<Command-a>", _select_all)
+
             if hidden:
                 eye = tk.Canvas(box, width=24, height=24, bg="#ffffff", highlightthickness=0,
                                 cursor="hand2")
