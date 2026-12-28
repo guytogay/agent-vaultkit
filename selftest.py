@@ -136,14 +136,20 @@ def main():
     expect_error("invalid cred_id is rejected", vk.VaultKitError, lambda: vk.encrypt_bytes("bad/id", PW, PLAIN))
     long_p = "C:\\Users\\someone\\AppData\\Local\\Temp\\very_long_directory_name\\CRED-EXAMPLE-01.vk"
     sp = vk._short_path(long_p)
-    assert len(sp) == 46 and "…" in sp and sp.startswith("C:\\") and sp.endswith("CRED-EXAMPLE-01.vk")
+    assert len(sp) <= 46 and "…" in sp and sp.startswith("C:\\") and sp.endswith("CRED-EXAMPLE-01.vk")
+    assert sp == "C:\\Users\\someone\\AppData\\…\\CRED-EXAMPLE-01.vk", sp
     assert vk._short_path("short.vk") == "short.vk"
-    ok("confirm-page paths are middle-shortened to one line; short names untouched")
+    win_p = "C:/Users/PC/WorkBuddy/2026-12-26-03-41-24/.tmp_gui"
+    assert vk._short_path(win_p) == "C:/Users/PC/…/2026-12-26-03-41-24/.tmp_gui"
+    ok("confirm-page paths are middle-shortened at folder boundaries; short names untouched")
 
     fake_measure = lambda s: 8 * len(s)  # noqa: E731  (8 px per char stands in for a dialog font)
     tight = vk._fit_path_lines("  folder  : " + sp, fake_measure, 446)
     assert tight.startswith("  folder  : ") and tight.endswith(".vk"), tight
-    assert "…" in tight and fake_measure(tight) <= 446 and "\n" not in tight, tight
+    assert "…" in tight and tight.count("…") == 1 and fake_measure(tight) <= 446 and "\n" not in tight, tight
+    prose = lambda s: int(8.2 * len(s))  # noqa: E731
+    cut = vk._fit_path_lines("  folder  : " + sp, prose, 446)
+    assert prose(cut) <= 446 and cut == "  folder  : C:\\Users\\someone\\…CRED-EXAMPLE-01.vk", cut
     unchanged = "  folder  : short/dir"
     assert vk._fit_path_lines(unchanged, fake_measure, 446) == unchanged
     ok("confirm-page path lines are pixel-fitted: label + value stay on one line")

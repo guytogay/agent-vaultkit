@@ -56,7 +56,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 ARMOR_BEGIN = "-----BEGIN VAULTKIT MESSAGE-----"
 ARMOR_END = "-----END VAULTKIT MESSAGE-----"
 MAX_INPUT = 2 * 1024 * 1024  # 2 MiB
@@ -625,21 +625,70 @@ def _dlg_body(*lines: str) -> str:
 
 
 def _short_path(p: str, limit: int = 46) -> str:
-    """Shorten a long path / file name in the middle with an ellipsis so it stays on one line."""
+    """Shorten a long path / file name in the middle with an ellipsis to fit `limit` chars.
+
+    Paths are cut at folder boundaries (whole pieces dropped around the ellipsis) so a
+    folder name or date is never cut in half; a single long name with no separator
+    falls back to a plain middle cut.
+    """
     if len(p) <= limit:
         return p
+    parts = [x for x in re.split(r"(?<=[/\\])", p) if x]
+    if len(parts) >= 3:
+        budget = limit - 1
+        best = None
+        for k in (2, 1):            # keep the last folder plus its parent when they fit
+            if k >= len(parts):
+                continue
+            j = len(parts) - k
+            tail = "".join(parts[j:])
+            prev = parts[j - 1]
+            sep = prev[-1] if prev and prev[-1] in "/\\" else ""
+            room = budget - len(tail) - len(sep)
+            if room <= 0:
+                continue
+            for i in range(1, j):
+                head = "".join(parts[:i])
+                if len(head) > room:
+                    break
+                cand = head + "…" + sep + tail
+                score = (i + k, len(cand))
+                if best is None or score > best[0]:
+                    best = (score, cand)
+        if best:
+            return best[1]
     keep = limit - 1
     head = keep // 3
     return p[:head] + "…" + p[-(keep - head):]
+
+
+def _drop_head_part(a: str) -> str:
+    """Drop the last path piece of A at a separator (keeping the separator); else one char."""
+    cut = max(a.rstrip("/\\").rfind("/"), a.rstrip("/\\").rfind("\\"))
+    return a[:cut + 1] if cut > 0 else a[:-1]
+
+
+def _drop_tail_part(b: str) -> str:
+    """Drop the first path piece of B up to a separator (keeping the separator); else one char."""
+    cuts = [i for i in (b.find("/"), b.find("\\")) if i >= 0]
+    if cuts:
+        i = min(cuts)
+        if i > 0:
+            return b[i:]
+        nxt = [j for j in (b.find("/", 1), b.find("\\", 1)) if j > 0]
+        if nxt:
+            return b[min(nxt):]
+    return b[1:]
 
 
 def _fit_path_lines(prompt: str, measure, max_px: int) -> str:
     """Keep a path value on the same line as its 'file' / 'folder' label.
 
     measure(text) returns the pixel width in the dialog font. When a whole line is
-    wider than max_px, widen the middle ellipsis (trimming near the ellipsis, so the
-    start and the end of the path survive) until the line fits -- a soft wrap would
-    push the value onto the next line and drop its indentation.
+    wider than max_px, widen the middle ellipsis until the line fits -- a soft wrap
+    would push the value onto the next line and drop its indentation. Trimming goes
+    whole path pieces at a time (at '/' / '\\', alternating head and tail) so the
+    ellipsis lands between folder names instead of cutting a name or a date in half.
     """
     tags = ("  file    : ", "  folder  : ")
     out = []
@@ -647,14 +696,33 @@ def _fit_path_lines(prompt: str, measure, max_px: int) -> str:
         for tag in tags:
             if line.startswith(tag) and measure(line) > max_px:
                 head, body = tag, line[len(tag):]
-                a, sep, b = body.partition("…")
-                if not sep:
-                    a, b = body, ""
+                if "…" in body:
+                    a, _, b = body.partition("…")
+                else:
+                    mid = len(body) // 2
+                    a, b = body[:mid], body[mid:]
+                turn = 1
                 while (a or b) and measure(head + a + "…" + b) > max_px:
-                    if len(a) >= len(b):
+                    a_sep = "/" in a or "\\" in a
+                    b_sep = "/" in b or "\\" in b
+                    if a_sep and b_sep:
+                        if turn == 1 and b:
+                            b = _drop_tail_part(b)
+                        elif a:
+                            a = _drop_head_part(a)
+                        else:
+                            b = _drop_tail_part(b)
+                        turn ^= 1
+                    elif b_sep:
+                        b = _drop_tail_part(b)
+                    elif a_sep:
+                        a = _drop_head_part(a)
+                    elif len(a) >= len(b) and a:
                         a = a[:-1]
-                    else:
+                    elif b:
                         b = b[1:]
+                    else:
+                        break
                 line = head + a + "…" + b
                 break
         out.append(line)
