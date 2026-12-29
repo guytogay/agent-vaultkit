@@ -318,6 +318,33 @@ def main():
         assert "Y" * 100 in full_ask and "tail-danger" in full_ask and "…(+" not in full_ask, full_ask
         ok("exec --from: truncated preview hands the full sanitized command to the unlock dialog")
 
+        long_prog = "very_long_program_name_" + "p" * 40
+        captured_ask.clear()
+        try:
+            vk.dialog_ask = _capture_ask
+            rc = vk.cmd_exec(SimpleNamespace(label="long program", from_file=str(cap_out), ask_username=False,
+                                             secret_env="VAULTKIT_SECRET", user_env=None, pass_fd=None,
+                                             values_fd=None, command=["--", long_prog]))
+        finally:
+            vk.dialog_ask = orig_ask
+        assert rc == vk.EXIT_CANCELLED
+        assert "…(+" in captured_ask["prompt"], captured_ask["prompt"]
+        assert captured_ask["expand_text"].startswith("Program: " + long_prog + "\n"), captured_ask["expand_text"]
+
+        captured_ask.clear()
+        many_cmd = [sys.executable] + [f"arg{i:03d}" for i in range(99)]
+        try:
+            vk.dialog_ask = _capture_ask
+            rc = vk.cmd_exec(SimpleNamespace(label="many args", from_file=str(cap_out), ask_username=False,
+                                             secret_env="VAULTKIT_SECRET", user_env=None, pass_fd=None,
+                                             values_fd=None, command=["--"] + many_cmd))
+        finally:
+            vk.dialog_ask = orig_ask
+        assert rc == vk.EXIT_CANCELLED
+        assert len(captured_ask["prompt"]) > 300 and "chars not shown" in captured_ask["prompt"], captured_ask["prompt"]
+        assert "(99 args):" in captured_ask["prompt"], captured_ask["prompt"]
+        ok("exec --from: long program name / big preview reach the dialog uncapped with markers + expand view")
+
         orig_dialog = vk.dialog_ask
         try:
             vk.dialog_ask = lambda *a, **k: None
@@ -564,7 +591,7 @@ def main():
             assert "Purpose (self-reported by requester): sync files Purpose: forged ok" in p0, p0
             assert "\x07" not in p0 and "\nPurpose: forged" not in p0, p0
             assert sum(1 for ln in p0.split("\n") if ln.startswith("Purpose")) == 1, p0
-            clean_code = vk._one_line(code, 1_000_000)
+            clean_code = vk._escape_arg(code)
             want_piece = clean_code[:32] + f"…(+{len(clean_code) - 32} chars)"
             prog = vk.Path(sys.executable).name
             assert f"Will run: {prog} (5 args): -c {want_piece} argA argC argD" in p0, p0
@@ -600,15 +627,39 @@ def main():
             tlong = vk._exec_target(["prog", "Z" * 200])
             assert tlong == "prog (1 arg): " + "Z" * 32 + "…(+168 chars)", tlong
             tcf = vk._exec_target(["prog", "a\u202eb\u200bc"])
-            assert tcf == "prog (1 arg): a b c", tcf
+            assert tcf == "prog (1 arg): a\\u202eb\\u200bc", tcf
             assert not any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in tcf), tcf
             assert vk._exec_target(["prog"]) == "prog"
             tmany = vk._exec_target(["prog"] + [f"arg{i:03d}" for i in range(100)])
             assert tmany.startswith("prog (100 args): ") and "more args" in tmany and "chars not shown" in tmany, tmany
             assert len(tmany) <= 540, len(tmany)
             full = vk._exec_full(["python3", "-c", "Z" * 40, "a\u202eb"])
-            assert full == "Program: python3\nArguments: 3\n 1. -c\n 2. " + "Z" * 40 + "\n 3. a b", full
+            assert full == "Program: python3\nArguments: 3\n 1. -c\n 2. " + "Z" * 40 + "\n 3. a\\u202eb", full
             ok("unlock preview lists every argument; long args get '+N chars', over-budget tail gets an explicit marker")
+
+            # W11: adversarial argv -- truncation flag matches markers; hidden chars stay faithful as \uXXXX
+            for n, cut_want in ((31, False), (32, False), (33, True)):
+                tv, cut = vk._exec_view(["prog", "A" * n])
+                assert cut is cut_want and ("…(+" in tv) is cut_want, (n, tv, cut)
+            lp = "very_long_program_name_" + "p" * 40
+            tlp, cut_lp = vk._exec_view([lp])
+            assert cut_lp and "…(+" in tlp, tlp
+            tfull = vk._exec_full(["prog", "a\u202eb\u200bc", "x\ty", "l1\nl2"])
+            assert " 1. a\\u202eb\\u200bc" in tfull and " 2. x\\u0009y" in tfull and " 3. l1\\u000al2" in tfull, tfull
+            assert not any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in tfull.replace("\n", "")), tfull
+            tail_arg = "Q" * 150 + "tail-danger"
+            tv2, cut2 = vk._exec_view(["prog", tail_arg, "after-cut-arg"])
+            assert cut2 and "…(+" in tv2, tv2
+            fv2 = vk._exec_full(["prog", tail_arg, "after-cut-arg"])
+            assert tail_arg in fv2 and "after-cut-arg" in fv2, fv2
+            # budget path: many args -> explicit marker, cut True, full view has every arg
+            many = ["prog"] + [f"arg{i:03d}" for i in range(100)]
+            tv3, cut3 = vk._exec_view(many)
+            assert cut3 and "chars not shown" in tv3, tv3
+            fv3 = vk._exec_full(many)
+            assert all(f"{i}. arg{i-1:03d}" in fv3 for i in range(1, 101)), fv3[-200:]
+            assert len(fv3) > len(tv3) and "arg099" in fv3
+            ok("adversarial argv: cut flag == marker, hidden chars shown as \\uXXXX, full view keeps every arg")
 
     print("== Tk dialog: eye icon, clipboard (paste yes; copy/cut off in masked fields) ==")
     try:

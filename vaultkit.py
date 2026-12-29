@@ -69,7 +69,7 @@ import sys
 import unicodedata
 from pathlib import Path
 
-VERSION = "1.3.4"
+VERSION = "1.3.5"
 # VaultKit's own exit codes live in a reserved 200+ block; the exec child's code passes through.
 EXIT_BAD_PASSWORD = 200   # wrong master password after 3 attempts, or modified ciphertext
 EXIT_CANCELLED = 201      # dialog Cancel / Save not clicked / interrupted
@@ -881,7 +881,8 @@ def ask_unlock_decrypt(env: dict, requester: str = "", timeout: int = 0, attempt
     notice = ""
     requester = _one_line(requester, 60)
     purpose = _one_line(purpose, 160)
-    target = _one_line(target, 180)
+    # target comes already escaped and bounded from _exec_view(); do not re-collapse its
+    # spaces or cap it here -- that would silently cut the preview again.
     head = [f"Requested by: {requester} (self-reported, not verified)" if requester else "",
             f"Purpose (self-reported by requester): {purpose}" if purpose else "",
             f"Will run: {target}" if target else ""]
@@ -1166,10 +1167,29 @@ def cmd_capture(a) -> int:
     return 0
 
 
+def _escape_arg(arg: str) -> str:
+    r"""Argument text for the unlock preview / full view, keeping it faithful to argv.
+
+    Invisible / formatting characters (Unicode categories Cc, Cf, Zl, Zp: newlines, tabs,
+    bidi overrides, zero-width joiners, ...) are shown as visible escapes (\uXXXX, or
+    \UXXXXXXXX above U+FFFF) instead of being turned into spaces, so the human sees
+    exactly which hidden characters are in the argument. Nothing else is changed:
+    spaces, CJK and emoji stay as they are, and no length cap is applied.
+    """
+    out = []
+    for ch in str(arg or ""):
+        if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            cp = ord(ch)
+            out.append(f"\\u{cp:04x}" if cp <= 0xFFFF else f"\\U{cp:08x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _arg_text(arg: str, per_arg: int = 32) -> str:
-    """One sanitized argument for the unlock preview; long ones are cut with an explicit
+    """One escaped argument for the unlock preview; long ones are cut with an explicit
     '…(+N chars)' marker so the human sees that characters were hidden."""
-    s = _one_line(arg, 1_000_000)
+    s = _escape_arg(arg)
     if not s:
         return '""'
     if len(s) <= per_arg:
@@ -1177,20 +1197,26 @@ def _arg_text(arg: str, per_arg: int = 32) -> str:
     return s[:per_arg] + f"…(+{len(s) - per_arg} chars)"
 
 
-def _exec_target(cmd: list[str], per_arg: int = 32, max_total: int = 480) -> str:
-    """What exec is about to run, shown on the unlock dialog.
+def _exec_view(cmd: list[str], per_arg: int = 32, max_total: int = 480) -> tuple[str, bool]:
+    """Build the unlock preview and report whether anything was cut.
 
-    Shows the program, the number of arguments and every argument. Each argument is
-    sanitized to one line (_one_line) and, if longer than per_arg, cut with an explicit
-    '…(+N chars)' marker. Only when the whole preview would exceed max_total are the
-    remaining arguments replaced by one explicit '… (+K more args, +M chars not shown)'
-    marker -- arguments are never dropped silently.
+    Returns (text, truncated). truncated is True whenever the program name or any
+    argument was shortened, or the total-budget marker was added -- the expand toggle
+    is driven by this boolean, not by parsing the preview text.
     """
-    prog = _one_line(Path(cmd[0]).name or cmd[0], per_arg + 8) or '""'
+    raw_prog = Path(cmd[0]).name or cmd[0]
+    prog_clean = _escape_arg(raw_prog) or '""'
+    prog = _arg_text(raw_prog, per_arg + 8)
+    truncated = prog != prog_clean
     args = cmd[1:]
     if not args:
-        return prog
-    pieces = [_arg_text(a, per_arg) for a in args]
+        return prog, truncated
+    pieces = []
+    for a in args:
+        piece = _arg_text(a, per_arg)
+        if piece != (_escape_arg(a) or '""'):
+            truncated = True
+        pieces.append(piece)
     head = f"{prog} ({len(args)} arg{'s' if len(args) != 1 else ''}):"
     out = head
     used = len(head)
@@ -1201,21 +1227,28 @@ def _exec_target(cmd: list[str], per_arg: int = 32, max_total: int = 480) -> str
             continue
         rest = pieces[i:]
         out += f" … (+{len(rest)} more arg{'s' if len(rest) != 1 else ''}, {sum(len(p) for p in rest)} chars not shown)"
+        truncated = True
         break
-    return out
+    return out, truncated
+
+
+def _exec_target(cmd: list[str], per_arg: int = 32, max_total: int = 480) -> str:
+    """What exec is about to run, shown on the unlock dialog (the compact preview)."""
+    return _exec_view(cmd, per_arg, max_total)[0]
 
 
 def _exec_full(cmd: list[str]) -> str:
-    """Full sanitized command behind the unlock preview, for the 'Show full command' view.
+    r"""Full sanitized command behind the unlock preview, for the 'Show full command' view.
 
-    Every argument goes through _one_line with no length cap (Cc/Cf/Zl/Zp still become
-    spaces), one numbered argument per line, so nothing in the real command is hidden.
+    Every part goes through _escape_arg (invisible / formatting characters shown as
+    visible \uXXXX escapes), with no length cap, one numbered argument per line, so
+    nothing in the real command is hidden or silently changed.
     """
-    prog = _one_line(cmd[0], 1_000_000) or '""'
+    prog = _escape_arg(cmd[0]) or '""'
     args = cmd[1:]
     lines = [f"Program: {prog}", f"Arguments: {len(args)}" + ("" if args else " (none)")]
     for i, arg in enumerate(args, 1):
-        lines.append(f"{i:>2}. {_one_line(arg, 1_000_000) or chr(34) * 2}")
+        lines.append(f"{i:>2}. {_escape_arg(arg) or chr(34) * 2}")
     return "\n".join(lines)
 
 
@@ -1248,8 +1281,8 @@ def cmd_exec(a) -> int:
         if _has_pass_channel(a):
             data = decrypt_envelope(env_obj, _read_password(a))
         else:
-            target_text = _exec_target(cmd)
-            expand = _exec_full(cmd) if ("…(+" in target_text or "chars not shown" in target_text) else ""
+            target_text, cut = _exec_view(cmd)
+            expand = _exec_full(cmd) if cut else ""
             data = ask_unlock_decrypt(env_obj, requester=requester, timeout=timeout,
                                       purpose=label, target=target_text, expand_text=expand)
             if data is None:
