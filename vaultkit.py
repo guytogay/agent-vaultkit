@@ -35,12 +35,20 @@ Notes:
   - Secret fields are masked, with a small eye icon at the right of the field (Tk dialog)
     that reveals the text and turns into a slashed eye to hide it again; non-secret fields
     (username, metadata) are shown in plain text.
-  - --requester X: shown at the top of every dialog ("Requested by: X").
+  - --requester X: shown at the top of every dialog as "Requested by: X (self-reported, not verified)".
+  - Masked fields (secrets, master passwords) allow paste and Select All, but Copy / Cut are
+    disabled so the value is not left in the clipboard history; plain fields allow all four.
   - KDF: scrypt(N=32768,r=8,p=1) -> AES-256-GCM; AAD binds cred_id (changing the id breaks decryption).
   - unseal writes plaintext to stdout only; it does not touch the source or create temp files.
 
-Exit codes:
-  0 ok, 1 error, 2 wrong password, 4 dialog timed out, 130 cancelled by the human.
+Exit codes (VaultKit's own outcomes use 200+, so they never collide with an ordinary child
+command result; an exec child's exit code is passed through unchanged):
+  200 wrong password (after 3 attempts) or modified ciphertext
+  201 cancelled by the human / Save not clicked / interrupted
+  202 a dialog timed out (--timeout)
+  203 VaultKit error before the command ran or before anything was written
+  exec only: once the command starts, vaultkit exits with the command's own exit code
+             (128+N if the command was killed by signal N); 0 means the command succeeded.
 """
 from __future__ import annotations
 
@@ -56,7 +64,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.2.6"
+VERSION = "1.3.0"
+# VaultKit's own exit codes live in a reserved 200+ block; the exec child's code passes through.
+EXIT_BAD_PASSWORD = 200   # wrong master password after 3 attempts, or modified ciphertext
+EXIT_CANCELLED = 201      # dialog Cancel / Save not clicked / interrupted
+EXIT_TIMEOUT = 202        # a dialog timed out (--timeout)
+EXIT_ERROR = 203          # VaultKit error (usage, IO, target exists, command not found, ...)
 ARMOR_BEGIN = "-----BEGIN VAULTKIT MESSAGE-----"
 ARMOR_END = "-----END VAULTKIT MESSAGE-----"
 MAX_INPUT = 2 * 1024 * 1024  # 2 MiB
@@ -232,7 +245,7 @@ def envelope_info(env: dict) -> dict:
 #
 # The human types secrets into a native dialog and they come back here; the
 # passwords/values never appear in argv, logs or the agent's transcript.
-# Exit codes: 0 ok, 1 error, 2 wrong password, 4 dialog timed out, 130 cancelled.
+# Exit codes: 0 ok, 200 wrong password, 201 cancelled, 202 dialog timed out, 203 other error.
 # Contract:
 #   ask  -> returns the text on OK, None on Cancel, raises DialogTimeout on timeout
 #   confirm -> True when the OK button is clicked, False on Cancel/timeout
@@ -413,11 +426,13 @@ def _set_window_icon(root, tk):
 
 
 def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "OK",
-               timeout: int = 0, has_entry: bool = True):
+               timeout: int = 0, has_entry: bool = True, allow_copy: bool = True):
     """Tk dialog: text field with an inline eye icon (click to show/hide), Cancel / OK buttons.
 
     Returns the typed text (or True for a message box) on OK, None on cancel;
     raises DialogTimeout on timeout and _TkUnavailable when Tk cannot be used.
+    allow_copy=False removes Copy / Cut (menu and shortcuts) and keeps only Paste /
+    Select All, so a password cannot be (accidentally) left in the clipboard history.
     """
     _ensure_tcl_env()
     try:
@@ -492,18 +507,27 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
             box.pack(fill="x", pady=(14, 4))
             ent = tk.Entry(box, bd=0, highlightthickness=0, relief="flat", bg="#ffffff",
                            fg=fg, insertbackground=fg, font=_font(15),
-                           show="•" if hidden else "")
+                           show="•" if hidden else "", exportselection=False)
             ent.pack(side="left", fill="x", expand=True, ipady=8, padx=(10, 0))
 
             # Clipboard support: standard shortcuts (Cmd/Ctrl+C/V/X/A) plus a
-            # right-click menu (Cut / Copy / Paste / Select All). Tk's Entry class
-            # bindings implement <<Cut>>/<<Copy>>/<<Paste>> on every platform.
+            # right-click menu. Tk's Entry class bindings implement
+            # <<Cut>>/<<Copy>>/<<Paste>> on every platform. With allow_copy=False
+            # (masked password fields) Cut / Copy are removed from the menu and
+            # their shortcuts are swallowed, so the value stays out of the clipboard.
             menu = tk.Menu(ent, tearoff=0)
-            menu.add_command(label="Cut", command=lambda: ent.event_generate("<<Cut>>"))
-            menu.add_command(label="Copy", command=lambda: ent.event_generate("<<Copy>>"))
+            if allow_copy:
+                menu.add_command(label="Cut", command=lambda: ent.event_generate("<<Cut>>"))
+                menu.add_command(label="Copy", command=lambda: ent.event_generate("<<Copy>>"))
             menu.add_command(label="Paste", command=lambda: ent.event_generate("<<Paste>>"))
             menu.add_separator()
             menu.add_command(label="Select All", command=lambda: (ent.selection_range(0, "end"), ent.icursor("end")))
+            if not allow_copy:
+                def _no_copy(event=None):
+                    return "break"
+                for _seq in ("<<Copy>>", "<<Cut>>", "<Control-c>", "<Control-C>", "<Control-x>", "<Control-X>",
+                             "<Command-c>", "<Command-C>", "<Command-x>", "<Command-X>"):
+                    ent.bind(_seq, _no_copy)
 
             def _popup(event):
                 ent.focus_set()
@@ -597,7 +621,8 @@ def dialog_ask(title: str, prompt: str, hidden: bool = False, timeout: int = 0):
     if sys.platform == "darwin" and _dialog_backend() == "osascript":
         return _osascript_ask(title, prompt, hidden=hidden, timeout=timeout)
     try:
-        return _tk_dialog(title, prompt, hidden=hidden, ok_label="OK", timeout=timeout, has_entry=True)
+        return _tk_dialog(title, prompt, hidden=hidden, ok_label="OK", timeout=timeout,
+                          has_entry=True, allow_copy=not hidden)
     except _TkUnavailable:
         if sys.platform != "darwin":
             raise
@@ -750,7 +775,8 @@ def _fit_path_lines(prompt: str, measure, max_px: int) -> str:
 def ask_new_password(requester: str = "", timeout: int = 0, step: int = 0, total: int = 0):
     """Set a new master password (>= 8 chars, typed twice). Retries inside the dialog; None on cancel."""
     notice = ""
-    head = [f"Step {step}/{total}" if step and total else "", f"Requested by: {requester}" if requester else ""]
+    head = [f"Step {step}/{total}" if step and total else "",
+            f"Requested by: {requester} (self-reported, not verified)" if requester else ""]
     while True:
         prompt = _dlg_body(
             *head, notice,
@@ -773,10 +799,17 @@ def ask_new_password(requester: str = "", timeout: int = 0, step: int = 0, total
         return pw
 
 
-def ask_unlock_decrypt(env: dict, requester: str = "", timeout: int = 0, attempts: int = DIALOG_ATTEMPTS):
-    """Ask for the master password until it decrypts env. None on cancel; raises BadPassword after attempts."""
+def ask_unlock_decrypt(env: dict, requester: str = "", timeout: int = 0, attempts: int = DIALOG_ATTEMPTS,
+                       purpose: str = "", target: str = ""):
+    """Ask for the master password until it decrypts env. None on cancel; raises BadPassword after attempts.
+
+    Shows why the unlock is requested: purpose (for exec, the --label), the command about to
+    be run (target), and marks --requester as self-reported -- it is not an authenticated id.
+    """
     notice = ""
-    head = [f"Requested by: {requester}" if requester else ""]
+    head = [f"Requested by: {requester} (self-reported, not verified)" if requester else "",
+            f"Purpose: {purpose}" if purpose else "",
+            f"Will run: {target}" if target else ""]
     for i in range(attempts):
         prompt = _dlg_body(*head, notice, f"Enter the master password to unlock {env['cred_id']}.")
         pw = dialog_ask("VaultKit · Unlock", prompt, hidden=True, timeout=timeout)
@@ -887,7 +920,7 @@ def cmd_seal(a) -> int:
         pw = ask_new_password(requester=getattr(a, "requester", "") or "", timeout=_timeout(a))
         if pw is None:
             print("Cancelled.", file=sys.stderr)
-            return 130
+            return EXIT_CANCELLED
     text = encrypt_bytes(a.id, pw, data)
     out = Path(a.out)
     if out.exists():
@@ -912,10 +945,11 @@ def cmd_unseal(a) -> int:
     if _has_pass_channel(a):
         data = decrypt_envelope(env, _read_password(a))
     else:
-        data = ask_unlock_decrypt(env, requester=getattr(a, "requester", "") or "", timeout=_timeout(a))
+        data = ask_unlock_decrypt(env, requester=getattr(a, "requester", "") or "", timeout=_timeout(a),
+                                  purpose="unseal: print the decrypted record to stdout")
         if data is None:
             print("Cancelled.", file=sys.stderr)
-            return 130
+            return EXIT_CANCELLED
     out = getattr(sys.stdout, "buffer", None)
     if out is None:
         sys.stdout.write(data.decode("utf-8", errors="replace"))
@@ -958,7 +992,7 @@ def cmd_capture(a) -> int:
                 u = dialog_ask(_dlg_title("Capture", step, total), prompt, hidden=False, timeout=timeout)
                 if u is None:
                     print("Cancelled.", file=sys.stderr)
-                    return 130
+                    return EXIT_CANCELLED
                 username = u.strip() or None
                 break
         step += 1
@@ -973,7 +1007,7 @@ def cmd_capture(a) -> int:
             secret = dialog_ask(_dlg_title("Capture", step, total), prompt, hidden=True, timeout=timeout)
             if secret is None:
                 print("Cancelled.", file=sys.stderr)
-                return 130
+                return EXIT_CANCELLED
             if secret == "":
                 notice = "The secret was empty — nothing captured yet. Please enter it again."
                 continue
@@ -994,7 +1028,7 @@ def cmd_capture(a) -> int:
                               step=step if use_dialog_values else 0, total=total)
         if pw is None:
             print("Cancelled.", file=sys.stderr)
-            return 130
+            return EXIT_CANCELLED
     else:
         pw = _read_password(a)
 
@@ -1013,7 +1047,8 @@ def cmd_capture(a) -> int:
     rec["updated"] = _now_iso()
     text = encrypt_bytes(a.id, pw, json.dumps(rec, ensure_ascii=False, indent=2).encode("utf-8"))
     text_bytes = text.encode("utf-8")
-    fp = hashlib.sha256(text_bytes).hexdigest()[:16]
+    full_sha = hashlib.sha256(text_bytes).hexdigest()
+    fp = full_sha[:16]
 
     if confirm_page:
         step += 1
@@ -1032,7 +1067,7 @@ def cmd_capture(a) -> int:
         )
         if not dialog_confirm(_dlg_title("Confirm", step, total), summary, ok_label="Save", timeout=timeout):
             print("Cancelled.", file=sys.stderr)
-            return 130
+            return EXIT_CANCELLED
 
     out.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -1047,13 +1082,22 @@ def cmd_capture(a) -> int:
     if getattr(a, "json", False):
         print(json.dumps({
             "cred_id": a.id, "system": a.system or None, "kind": a.kind, "username": username,
-            "path": str(out), "bytes": len(text_bytes), "sha256": fp,
+            "path": str(out), "bytes": len(text_bytes), "sha256": fp, "sha256_full": full_sha,
         }, ensure_ascii=False))
     else:
         print(f"Captured -> {out}  (cred_id={a.id}, kind={a.kind}, username={username or '-'}, "
               f"sha256:{fp}, {len(text_bytes)} bytes)")
         print("The secret was typed in the dialog; no plaintext file was created. Keep the ciphertext where your workflow stores credentials.")
     return 0
+
+
+def _exec_target(cmd: list[str]) -> str:
+    """Short description of what exec is about to run, shown on the unlock dialog."""
+    name = Path(cmd[0]).name or cmd[0]
+    extra = len(cmd) - 1
+    if extra <= 0:
+        return name
+    return f"{name} ({extra} argument{'s' if extra != 1 else ''})"
 
 
 def cmd_exec(a) -> int:
@@ -1068,20 +1112,27 @@ def cmd_exec(a) -> int:
         raise VaultKitError(f"invalid --secret-env name: {senv!r}")
     if a.user_env and not ENV_NAME_RE.match(a.user_env):
         raise VaultKitError(f"invalid --user-env name: {a.user_env!r}")
+    if a.user_env:
+        # reject before any dialog: the second assignment would silently overwrite the secret
+        same = senv.upper() == a.user_env.upper() if os.name == "nt" else senv == a.user_env
+        if same:
+            raise VaultKitError(f"--user-env and --secret-env must be different names (both are {senv!r}); "
+                                "the username would overwrite the secret")
     timeout = _timeout(a)
     requester = getattr(a, "requester", "") or ""
     hint = getattr(a, "hint", "") or ""
-    head = [f"Requested by: {requester}" if requester else ""]
+    head = [f"Requested by: {requester} (self-reported, not verified)" if requester else ""]
     username = None
     if a.from_file:
         env_obj = parse_envelope(_read_cipher_text(a.from_file))
         if _has_pass_channel(a):
             data = decrypt_envelope(env_obj, _read_password(a))
         else:
-            data = ask_unlock_decrypt(env_obj, requester=requester, timeout=timeout)
+            data = ask_unlock_decrypt(env_obj, requester=requester, timeout=timeout,
+                                      purpose=getattr(a, "label", "") or "", target=_exec_target(cmd))
             if data is None:
                 print("Cancelled.", file=sys.stderr)
-                return 130
+                return EXIT_CANCELLED
         try:
             rec = json.loads(data.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as exc:
@@ -1112,7 +1163,7 @@ def cmd_exec(a) -> int:
                     u = dialog_ask(_dlg_title("One-time input", step, total), prompt, hidden=False, timeout=timeout)
                     if u is None:
                         print("Cancelled.", file=sys.stderr)
-                        return 130
+                        return EXIT_CANCELLED
                     if not u.strip():
                         notice = "The username was empty — it is required for --user-env. Please enter it again."
                         continue
@@ -1129,7 +1180,7 @@ def cmd_exec(a) -> int:
                 secret = dialog_ask(_dlg_title("One-time input", step, total), prompt, hidden=True, timeout=timeout)
                 if secret is None:
                     print("Cancelled.", file=sys.stderr)
-                    return 130
+                    return EXIT_CANCELLED
                 if secret == "":
                     notice = "The value was empty — the command was not started. Please enter it again."
                     continue
@@ -1147,7 +1198,12 @@ def cmd_exec(a) -> int:
         cp = subprocess.run(cmd, env=child_env)
     except FileNotFoundError as exc:
         raise VaultKitError(f"command not found: {cmd[0]}") from exc
-    return cp.returncode if cp.returncode >= 0 else 128 - cp.returncode
+    # The command ran: its own exit code is the result (VaultKit's 200+ codes never appear here).
+    rc = cp.returncode if cp.returncode >= 0 else 128 - cp.returncode
+    if rc != 0:
+        print(f"vaultkit: the command ran and exited with code {rc} (the command's own exit code)",
+              file=sys.stderr)
+    return rc
 
 
 def cmd_info(a) -> int:
@@ -1156,8 +1212,16 @@ def cmd_info(a) -> int:
     return 0
 
 
+class _Parser(argparse.ArgumentParser):
+    """ArgumentParser whose usage errors exit with VaultKit's own error code (203), not 2."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_ERROR, f"{self.prog}: error: {message}\n")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="vaultkit", description="Encrypt credential records as portable text ciphertext (stateless)")
+    ap = _Parser(prog="vaultkit", description="Encrypt credential records as portable text ciphertext (stateless)")
     ap.add_argument("--version", action="store_true", help="show version")
     sub = ap.add_subparsers(dest="cmd")
 
@@ -1241,19 +1305,19 @@ def main(argv: list[str] | None = None) -> int:
         return int(a.func(a) or 0)
     except DialogTimeout as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 4
+        return EXIT_TIMEOUT
     except BadPassword as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return EXIT_BAD_PASSWORD
     except VaultKitError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 1
+        return EXIT_ERROR
     except UnicodeDecodeError:
         print("error: file is not valid UTF-8 text", file=sys.stderr)
-        return 1
+        return EXIT_ERROR
     except KeyboardInterrupt:
         print("Cancelled.", file=sys.stderr)
-        return 130
+        return EXIT_CANCELLED
 
 
 if __name__ == "__main__":

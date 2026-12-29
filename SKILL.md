@@ -43,12 +43,12 @@ python3 <path-to>/vaultkit.py capture --id CRED-<SYSTEM>-NN -o <file.vk> \
 
 - The flow is a small dialog wizard with step numbers, in this order: (1) username if `--ask-username`; (2) the secret (masked; your `--hint` is shown); (3) the master password, typed twice; (4) a summary page (cred_id, system, username, only the secret length, ciphertext fingerprint) with **Save / Cancel**.
 - Invalid input re-opens the same dialog with the reason (secret empty, password under 8 characters, the two passwords differ) -- the human does not have to start over.
-- Masked fields (secret, master password) show a small **eye icon inside the right edge of the input field**: click it to reveal what was typed (the icon becomes an eye with a slash; click again to hide). Non-secret fields (username) are typed in plain text. The input field accepts clipboard paste (Cmd/Ctrl+V, or right-click -> Paste), also while masked, so long keys do not need to be typed by hand.
-- `--requester` is shown at the top of every dialog ("Requested by: ..."): use it so the human knows which agent is asking.
+- Masked fields (secret, master password) show a small **eye icon inside the right edge of the input field**: click it to reveal what was typed (the icon becomes an eye with a slash; click again to hide). Non-secret fields (username) are typed in plain text. Masked fields accept clipboard paste (Cmd/Ctrl+V, or right-click -> Paste) and Select All, so long keys do not need to be typed by hand; Cut and Copy are disabled in masked fields so the value is not kept in the clipboard history.
+- `--requester` is shown at the top of every dialog as "Requested by: ... (self-reported, not verified)": use it so the human knows which agent is asking. It is a label, not an authenticated identity.
 - The human types in native dialogs. The secret is sealed in memory and written only after they click Save; no plaintext file is created and the secret is never printed.
-- Stdout shows `cred_id`, `kind`, `username`, a short SHA-256 fingerprint and the output path. With `--json` stdout is a single JSON object `{cred_id, system, kind, username, path, bytes, sha256}` -- read the username from there instead of asking the human again. Report only those fields plus where you stored it.
+- Stdout shows `cred_id`, `kind`, `username`, a short SHA-256 fingerprint and the output path. With `--json` stdout is a single JSON object `{cred_id, system, kind, username, path, bytes, sha256, sha256_full}`: `sha256` is the 16-character fingerprint for display, `sha256_full` is the full 64-character SHA-256 of the ciphertext file for integrity checks / registering in more than one store. Read the username from there instead of asking the human again; report only those fields plus where you stored it.
 - Store/register the ciphertext in your workflow (notes, config repo, etc.) exactly as for `seal`. Do not echo the secret.
-- `--timeout SEC` (default 300, 0 = no timeout) closes the dialog if the human does not answer; the exit code is then `4` and nothing is saved.
+- `--timeout SEC` (default 300, 0 = no timeout) closes the dialog if the human does not answer; the exit code is then `202` and nothing is saved.
 
 ### Passing a one-time value (nothing is stored)
 
@@ -69,7 +69,7 @@ python3 <path-to>/vaultkit.py exec --label "<what it is for>" --from <file.vk> \
     [--user-env VAULTKIT_USER] -- <command...>
 ```
 
-After the master-password dialog the record is decrypted in memory and only `secret` (and `username`, if `--user-env` is given) is injected into the child environment. Prefer this over `unseal` when the command can read environment variables, so the plaintext does not pass through your context. A wrong password re-opens the dialog with an attempt notice (3 attempts, then exit `2`); `--requester` is shown on the unlock dialog too.
+The unlock dialog shows your `--label` as **Purpose**, what will run (`Will run: <command> (N args)`), the credential id and your `--requester` (marked self-reported) -- say clearly in `--label` what the credential is for (e.g. "call example API"). After the master-password dialog the record is decrypted in memory and only `secret` (and `username`, if `--user-env` is given) is injected into the child environment. `--user-env` and `--secret-env` must be different names; if they match VaultKit refuses before opening any dialog (exit `203`). Prefer this over `unseal` when the command can read environment variables, so the plaintext does not pass through your context. A wrong password re-opens the dialog with an attempt notice (3 attempts, then exit `200`).
 
 ## Reading a credential
 
@@ -107,7 +107,14 @@ Rotating the shared password (not the values) means repeating `unseal` + `seal` 
 
 ## Exit codes
 
-`0` success · `2` wrong password or modified ciphertext after 3 attempts (stop and tell the user) · `4` dialog timed out (`--timeout`, nothing was saved / no command started) · `130` cancelled by the user or Save was not clicked (stop) · `1` other error.
+VaultKit's own outcomes use the reserved `200`+ block, so they never collide with a command's own exit code:
+
+- `0` success (for `exec`: the command ran and returned 0)
+- `200` wrong password or modified ciphertext after 3 attempts (stop and tell the user)
+- `201` cancelled by the user / Save was not clicked / interrupted (stop)
+- `202` a dialog timed out (`--timeout`; nothing was saved, no command started)
+- `203` VaultKit error (bad arguments, unreadable file, target exists, command not found; nothing was saved / command not started)
+- `exec` only: once the command starts, VaultKit exits with the command's own exit code unchanged (`128+N` if killed by signal N). When it is non-zero VaultKit also prints `vaultkit: the command ran and exited with code N (the command's own exit code)` on stderr, so a command's code `4` is never mistaken for a VaultKit timeout (`202`).
 
 ## If the tool is not available
 

@@ -193,8 +193,8 @@ def main():
         ok("CLI unseal: right password, stdout equals plaintext byte-for-byte")
 
         cp = run_cli(["unseal", str(out)], pass_pw="wrong password")
-        assert cp.returncode == 2 and cp.stdout == b""
-        ok("CLI unseal: wrong password exits with code 2 and no stdout")
+        assert cp.returncode == vk.EXIT_BAD_PASSWORD and cp.stdout == b""
+        ok("CLI unseal: wrong password exits with code 200 (VaultKit block) and no stdout")
 
         cp = run_cli(["info", str(out)])
         inf = json.loads(cp.stdout.decode("utf-8"))
@@ -224,6 +224,7 @@ def main():
         assert j["cred_id"] == CFID + "-CAP" and j["username"] == "demo-user"
         assert j["bytes"] == cap_out.stat().st_size and j["path"] == str(cap_out)
         assert len(j["sha256"]) == 16 and j["kind"] == "password" and j["system"] == "Example"
+        assert len(j["sha256_full"]) == 64 and j["sha256_full"].startswith(j["sha256"])
         rec = json.loads(vk.decrypt_envelope(vk.parse_envelope(cap_out.read_text(encoding="utf-8")), PW))
         assert rec["cred_id"] == CFID + "-CAP" and rec["username"] == "demo-user"
         assert rec["secret"] == "VK-CAPTURE-SECRET-2026" and rec["kind"] == "password" and rec["system"] == "Example"
@@ -232,7 +233,7 @@ def main():
         ok("capture: JSON summary has username + fingerprint, never the secret; record decrypts; mode 600")
 
         cp = run_cli(["capture", "--id", CFID + "-CAP", "-o", str(cap_out)], pass_pw=PW, values=["x"])
-        assert cp.returncode == 1 and "already exists" in cp.stderr.decode("utf-8", "replace")
+        assert cp.returncode == vk.EXIT_ERROR and "already exists" in cp.stderr.decode("utf-8", "replace")
         ok("capture: refuses to overwrite an existing ciphertext")
 
         # portable file test channels (the path Windows uses) + LF-only bytes on disk
@@ -250,6 +251,7 @@ def main():
         assert rec2["username"] == "fileuser" and rec2["secret"] == "FILE-SECRET-9"
         assert b"\r\n" not in raw2 and raw2.endswith(b"\n")
         assert j2["bytes"] == len(raw2) and j2["sha256"] == hashlib.sha256(raw2).hexdigest()[:16]
+        assert j2["sha256_full"] == hashlib.sha256(raw2).hexdigest()
         ok("test channels --pass-file/--values-file work; ciphertext is LF-only and matches the reported bytes/sha256")
 
         print("== exec (secret injected via env only; non-interactive channels) ==")
@@ -270,6 +272,11 @@ def main():
         assert cp.returncode == 7
         ok("exec: propagates the child exit code")
 
+        cp = run_cli(["exec", "--label", "child returns 4", "--", sys.executable, "-c", "import sys; sys.exit(4)"],
+                     values=["not-a-secret"])
+        assert cp.returncode == 4 and b"command's own exit code" in cp.stderr, cp.stderr.decode("utf-8", "replace")
+        ok("exec: a child exit code 4 stays 4 and is labelled as the command's own code (VaultKit uses 200+)")
+
         child2 = ("import os,sys; "
                   "ok = os.environ.get('VK_SECRET')=='VK-CAPTURE-SECRET-2026' and os.environ.get('VK_USER')=='demo-user'; "
                   "print('user', os.environ.get('VK_USER')); sys.exit(0 if ok else 9)")
@@ -288,13 +295,18 @@ def main():
                                              values_fd=None, command=["--", sys.executable, "-c", "print('NO')"]))
         finally:
             vk.dialog_ask = orig_dialog
-        assert rc == 130
-        ok("exec: cancelled dialog returns 130 and does not start the command")
+        assert rc == vk.EXIT_CANCELLED
+        ok("exec: cancelled dialog returns 201 (VaultKit block) and does not start the command")
 
         expect_error("exec: invalid --secret-env is rejected", vk.VaultKitError,
                      lambda: vk.cmd_exec(SimpleNamespace(label="bad env", from_file=None, ask_username=False,
                                                          secret_env="BAD-NAME", user_env=None, pass_fd=None,
                                                          values_fd=None, command=["--", "true"])))
+        expect_error("exec: --user-env equal to --secret-env is rejected", vk.VaultKitError,
+                     lambda: vk.cmd_exec(SimpleNamespace(label="conflict", from_file=None, ask_username=True,
+                                                         secret_env="SAME_VAR", user_env="SAME_VAR", pass_fd=None,
+                                                         values_fd=None, command=["--", "true"])))
+        ok("exec: same --secret-env / --user-env name is rejected before any dialog (no silent overwrite)")
 
     print("== osascript wrapper protocol ==")
     class _CP:
@@ -427,18 +439,18 @@ def main():
             out3 = td / "CRED-VKFAKE-03.vk"
             env, lf = env_for(["carl", "VK-CANCEL-1", PW, PW, None])
             cp = run_cli(["capture", "--id", "CRED-VKFAKE-03", "-o", str(out3), "--ask-username"], env=env)
-            assert cp.returncode == 130 and not out3.exists()
+            assert cp.returncode == 201 and not out3.exists()
             assert b"Cancelled." in cp.stderr
-            ok("capture wizard: Cancel on the confirmation page returns 130 and writes nothing")
+            ok("capture wizard: Cancel on the confirmation page returns 201 and writes nothing")
 
             # W4: timeout while asking for the secret -> 4, nothing written
             out4 = td / "CRED-VKFAKE-04.vk"
             env, lf = env_for(["dana", "__VAULTKIT_TIMEOUT__"])
             cp = run_cli(["capture", "--id", "CRED-VKFAKE-04", "-o", str(out4), "--ask-username",
                           "--timeout", "7"], env=env)
-            assert cp.returncode == 4 and not out4.exists()
+            assert cp.returncode == 202 and not out4.exists()
             assert b"timed out" in cp.stderr
-            ok("capture wizard: dialog timeout exits 4, mentions the timeout, writes nothing")
+            ok("capture wizard: dialog timeout exits 202, mentions the timeout, writes nothing")
 
             # W5: unlock -- wrong password re-prompts with an attempt notice; 3 wrong -> 2; cancel -> 130
             env, lf = env_for(["wrong-pw-1", PW])
@@ -448,17 +460,18 @@ def main():
             log = read_log(lf)
             assert len(log) == 2 and "Wrong password (attempt 1 of 3)" in log[1]["prompt"]
             assert "Requested by: wizard-test" in log[0]["prompt"]
-            ok("unlock dialog: wrong password re-prompts with attempt notice, then succeeds")
+            assert "Purpose: unseal" in log[0]["prompt"] and "(self-reported, not verified)" in log[0]["prompt"]
+            ok("unlock dialog: shows purpose + self-reported requester; wrong password re-prompts, then succeeds")
 
             env, lf = env_for(["bad-1", "bad-2", "bad-3"])
             cp = run_cli(["unseal", str(out1)], env=env)
-            assert cp.returncode == 2 and cp.stdout == b"" and len(read_log(lf)) == 3
-            ok("unlock dialog: three wrong passwords exit 2 with no stdout")
+            assert cp.returncode == 200 and cp.stdout == b"" and len(read_log(lf)) == 3
+            ok("unlock dialog: three wrong passwords exit 200 with no stdout")
 
             env, lf = env_for([None])
             cp = run_cli(["unseal", str(out1)], env=env)
-            assert cp.returncode == 130
-            ok("unlock dialog: Cancel exits 130")
+            assert cp.returncode == 201
+            ok("unlock dialog: Cancel exits 201")
 
             # W6: exec one-time wizard -- steps, requester, hint, env-only injection
             env, lf = env_for(["otpuser", "OTP-777"])
@@ -478,14 +491,36 @@ def main():
 
             env, lf = env_for([None])
             cp = run_cli(["exec", "--label", "x", "--", sys.executable, "-c", "print('NO')"], env=env)
-            assert cp.returncode == 130 and b"NO" not in cp.stdout
+            assert cp.returncode == 201 and b"NO" not in cp.stdout
             env, lf = env_for(["__VAULTKIT_TIMEOUT__"])
             cp = run_cli(["exec", "--label", "x", "--timeout", "3", "--", sys.executable, "-c", "print('NO')"],
                          env=env)
-            assert cp.returncode == 4 and b"NO" not in cp.stdout
-            ok("exec wizard: Cancel -> 130, timeout -> 4, and the command never starts")
+            assert cp.returncode == 202 and b"NO" not in cp.stdout
+            ok("exec wizard: Cancel -> 201, timeout -> 202, and the command never starts")
 
-    print("== Tk dialog: inline eye icon toggles masking (automated) ==")
+            # W7: exec --from unlock dialog shows the --label purpose, the command, and self-reported requester
+            env, lf = env_for([PW])
+            child = "import os,sys; sys.exit(0 if os.environ.get('VAULTKIT_SECRET')=='VK-WIZARD-SECRET' else 9)"
+            cp = run_cli(["exec", "--label", "send OTP to SMS gateway", "--from", str(out1),
+                          "--requester", "demo-agent", "--", sys.executable, "-c", child], env=env)
+            assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
+            log = read_log(lf)
+            assert [x["title"] for x in log] == ["VaultKit · Unlock"], log
+            p0 = log[0]["prompt"]
+            assert "Purpose: send OTP to SMS gateway" in p0, p0
+            assert "Will run: " in p0 and "python" in p0, p0
+            assert "Requested by: demo-agent (self-reported, not verified)" in p0, p0
+            assert "CRED-VKFAKE-01" in p0, p0
+            ok("exec --from: unlock dialog shows --label purpose, target command and self-reported requester")
+
+            env, lf = env_for(["VK-UNUSED"])
+            cp = run_cli(["exec", "--label", "conflict", "--ask-username", "--user-env", "SAME", "--secret-env", "SAME",
+                          "--", sys.executable, "-c", "print('NO')"], env=env)
+            assert cp.returncode == 203 and b"must be different names" in cp.stderr, cp.stderr.decode("utf-8", "replace")
+            assert b"NO" not in cp.stdout and not lf.exists()
+            ok("exec: env name conflict exits 203 with no dialog opened and no command started")
+
+    print("== Tk dialog: eye icon, clipboard (paste yes; copy/cut off in masked fields) ==")
     try:
         import tkinter as tk
         import tkinter.font  # noqa: F401
@@ -530,6 +565,20 @@ def main():
                 self.update()
                 seen_ui["paste_event"] = ent.get() == long_key
 
+                # Copy / Cut shortcuts must be swallowed in a masked field
+                ent.selection_range(0, "end")
+                self.clipboard_clear()
+                self.clipboard_append("CLIP-SENTINEL")
+                ent.event_generate("<Control-c>")
+                self.update()
+                seen_ui["copy_blocked"] = self.clipboard_get() == "CLIP-SENTINEL" and ent.get() == long_key
+                ent.event_generate("<Control-x>")
+                self.update()
+                seen_ui["cut_blocked"] = self.clipboard_get() == "CLIP-SENTINEL" and ent.get() == long_key
+                seen_ui["copy_binding"] = bool(ent.bind("<Control-c>")) and bool(ent.bind("<Control-x>"))
+                self.clipboard_clear()
+                self.clipboard_append(long_key)
+
                 # right-click menu exists on the entry and its Paste entry works
                 menus = []
 
@@ -558,15 +607,54 @@ def main():
         tk.Tk.wait_window = _driver_wait
         try:
             vk._ensure_tcl_env()
-            val = vk._tk_dialog("t", "prompt", hidden=True, ok_label="OK", timeout=15, has_entry=True)
+            val = vk._tk_dialog("t", "prompt", hidden=True, ok_label="OK", timeout=15, has_entry=True,
+                                allow_copy=False)
         finally:
             tk.Tk.wait_window = orig_wait
         long_key = "PASTED-LONG-KEY-" + "x" * 40
         assert val == long_key and seen_ui.get("revealed") and seen_ui.get("masked_again"), (val, seen_ui)
         assert seen_ui.get("paste_event") and seen_ui.get("paste_menu"), seen_ui
-        assert seen_ui.get("menu_labels")[:5] == ["Cut", "Copy", "Paste", None, "Select All"], seen_ui
+        assert seen_ui.get("menu_labels") == ["Paste", None, "Select All"], seen_ui
+        assert seen_ui.get("copy_blocked") and seen_ui.get("cut_blocked") and seen_ui.get("copy_binding"), seen_ui
         assert seen_ui.get("icon"), seen_ui
-        ok("Tk dialog: lock window icon set; eye toggles masking; Ctrl/Cmd+V and right-click Paste work")
+        ok("Tk masked dialog (allow_copy=False): lock icon set, eye toggles; paste works; Copy/Cut removed & blocked")
+
+        # plain field keeps the full Cut / Copy / Paste / Select All menu
+        seen_plain = {}
+
+        def _driver_plain(self, window=None):
+            def act():
+                entries, menus, buttons = [], [], []
+
+                def walk(w):
+                    for c in w.winfo_children():
+                        if isinstance(c, tk.Entry):
+                            entries.append(c)
+                        if isinstance(c, tk.Menu):
+                            menus.append(c)
+                        if isinstance(c, tk.Button):
+                            buttons.append(c)
+                        walk(c)
+
+                walk(self)
+                labels = []
+                m = menus[0]
+                for i in range(m.index("end") + 1):
+                    labels.append(m.entrycget(i, "label") if m.type(i) == "command" else None)
+                seen_plain["labels"] = labels
+                entries[0].insert(0, "plain-user")
+                [b for b in buttons if b.cget("text") == "OK"][0].invoke()
+
+            self.after(80, act)
+            orig_wait(self, window)
+
+        tk.Tk.wait_window = _driver_plain
+        try:
+            val2 = vk._tk_dialog("t", "plain", hidden=False, ok_label="OK", timeout=15, has_entry=True)
+        finally:
+            tk.Tk.wait_window = orig_wait
+        assert val2 == "plain-user" and seen_plain.get("labels") == ["Cut", "Copy", "Paste", None, "Select All"], seen_plain
+        ok("Tk plain dialog: Cut / Copy / Paste / Select All menu intact for non-secret fields")
 
     print(f"\nAll passed: {len(PASSED)} checks")
     return 0
