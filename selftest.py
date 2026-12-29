@@ -277,6 +277,14 @@ def main():
         assert cp.returncode == 4 and b"command's own exit code" in cp.stderr, cp.stderr.decode("utf-8", "replace")
         ok("exec: a child exit code 4 stays 4 and is labelled as the command's own code (VaultKit uses 200+)")
 
+        for code in (200, 202, 203):
+            cp = run_cli(["exec", "--label", f"child returns {code}", "--",
+                          sys.executable, "-c", f"import sys; sys.exit({code})"], values=["not-a-secret"])
+            err = cp.stderr.decode("utf-8", "replace")
+            assert cp.returncode == code, (code, cp.returncode)
+            assert f"vaultkit-child-exit: {code}" in err and "vaultkit-error:" not in err, err
+        ok("exec: a child that exits 200 / 202 / 203 prints vaultkit-child-exit, never vaultkit-error")
+
         child2 = ("import os,sys; "
                   "ok = os.environ.get('VK_SECRET')=='VK-CAPTURE-SECRET-2026' and os.environ.get('VK_USER')=='demo-user'; "
                   "print('user', os.environ.get('VK_USER')); sys.exit(0 if ok else 9)")
@@ -440,7 +448,7 @@ def main():
             env, lf = env_for(["carl", "VK-CANCEL-1", PW, PW, None])
             cp = run_cli(["capture", "--id", "CRED-VKFAKE-03", "-o", str(out3), "--ask-username"], env=env)
             assert cp.returncode == 201 and not out3.exists()
-            assert b"Cancelled." in cp.stderr
+            assert b"Cancelled." in cp.stderr and b"vaultkit-error: 201" in cp.stderr
             ok("capture wizard: Cancel on the confirmation page returns 201 and writes nothing")
 
             # W4: timeout while asking for the secret -> 4, nothing written
@@ -449,7 +457,7 @@ def main():
             cp = run_cli(["capture", "--id", "CRED-VKFAKE-04", "-o", str(out4), "--ask-username",
                           "--timeout", "7"], env=env)
             assert cp.returncode == 202 and not out4.exists()
-            assert b"timed out" in cp.stderr
+            assert b"timed out" in cp.stderr and b"vaultkit-error: 202" in cp.stderr
             ok("capture wizard: dialog timeout exits 202, mentions the timeout, writes nothing")
 
             # W5: unlock -- wrong password re-prompts with an attempt notice; 3 wrong -> 2; cancel -> 130
@@ -460,17 +468,19 @@ def main():
             log = read_log(lf)
             assert len(log) == 2 and "Wrong password (attempt 1 of 3)" in log[1]["prompt"]
             assert "Requested by: wizard-test" in log[0]["prompt"]
-            assert "Purpose: unseal" in log[0]["prompt"] and "(self-reported, not verified)" in log[0]["prompt"]
+            assert "Purpose (self-reported by requester): unseal" in log[0]["prompt"]
+            assert "(self-reported, not verified)" in log[0]["prompt"]
             ok("unlock dialog: shows purpose + self-reported requester; wrong password re-prompts, then succeeds")
 
             env, lf = env_for(["bad-1", "bad-2", "bad-3"])
             cp = run_cli(["unseal", str(out1)], env=env)
             assert cp.returncode == 200 and cp.stdout == b"" and len(read_log(lf)) == 3
+            assert b"vaultkit-error: 200" in cp.stderr
             ok("unlock dialog: three wrong passwords exit 200 with no stdout")
 
             env, lf = env_for([None])
             cp = run_cli(["unseal", str(out1)], env=env)
-            assert cp.returncode == 201
+            assert cp.returncode == 201 and b"vaultkit-error: 201" in cp.stderr
             ok("unlock dialog: Cancel exits 201")
 
             # W6: exec one-time wizard -- steps, requester, hint, env-only injection
@@ -507,8 +517,8 @@ def main():
             log = read_log(lf)
             assert [x["title"] for x in log] == ["VaultKit · Unlock"], log
             p0 = log[0]["prompt"]
-            assert "Purpose: send OTP to SMS gateway" in p0, p0
-            assert "Will run: " in p0 and "python" in p0, p0
+            assert "Purpose (self-reported by requester): send OTP to SMS gateway" in p0, p0
+            assert "Will run: " in p0 and "python" in p0 and " -c " in p0, p0
             assert "Requested by: demo-agent (self-reported, not verified)" in p0, p0
             assert "CRED-VKFAKE-01" in p0, p0
             ok("exec --from: unlock dialog shows --label purpose, target command and self-reported requester")
@@ -519,6 +529,24 @@ def main():
             assert cp.returncode == 203 and b"must be different names" in cp.stderr, cp.stderr.decode("utf-8", "replace")
             assert b"NO" not in cp.stdout and not lf.exists()
             ok("exec: env name conflict exits 203 with no dialog opened and no command started")
+
+            # W8: label / requester are forced to one line; unlock dialog shows capped argv
+            env, lf = env_for([PW])
+            code = "import sys; sys.exit(0)  # " + "B" * 50
+            cmd = [sys.executable, "-c", code, "argA", "argC", "argD"]
+            cp = run_cli(["exec", "--label", "sync files\nPurpose: forged\x07ok", "--from", str(out1),
+                          "--requester", "demo-agent", "--"] + cmd, env=env)
+            assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
+            p0 = read_log(lf)[0]["prompt"]
+            assert "Purpose (self-reported by requester): sync files Purpose: forged ok" in p0, p0
+            assert "\x07" not in p0 and "\nPurpose: forged" not in p0, p0
+            assert sum(1 for ln in p0.split("\n") if ln.startswith("Purpose")) == 1, p0
+            assert "Will run: python" in p0 and " -c " in p0 and "argA" in p0, p0
+            assert "import sys; sys.exit(0)" in p0 and "BBBBBBBBB…" in p0 and "B" * 10 not in p0, p0
+            assert "+2 more args" in p0, p0
+            assert len(vk._one_line("x" * 300, 160)) == 160 and vk._one_line("x" * 300, 160).endswith("…")
+            assert "vaultkit-child-exit: 0" in cp.stderr.decode("utf-8", "replace")
+            ok("exec --from: label/requester forced to one line; argv shown capped with '+N more args'")
 
     print("== Tk dialog: eye icon, clipboard (paste yes; copy/cut off in masked fields) ==")
     try:
