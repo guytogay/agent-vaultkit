@@ -709,6 +709,28 @@ def main():
             assert " 1. C:\\\\Users\\\\PC\\\\x.py" in fpath and " 2. a\\u202eb" in fpath, fpath
             ok("escape is injective: backslash doubled, invisible ranges escaped, truncation never splits \\uXXXX")
 
+            # W13: non-ASCII space separators (Zs) are escaped; ASCII space and printable text are not
+            non_ascii_zs = (0x00A0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007,
+                            0x2008, 0x2009, 0x200A, 0x202F, 0x205F, 0x3000)
+            for cp in non_ascii_zs:
+                out = vk._escape_arg("x" + chr(cp) + "y")
+                assert out == f"x\\u{cp:04x}y", (hex(cp), out)
+                assert _unescape(out) == "x" + chr(cp) + "y", (hex(cp), out)
+            assert vk._escape_arg("a b") == "a b"
+            assert vk._escape_arg("a\u00a0b") != vk._escape_arg("a b")
+            t_nbsp = vk._exec_target(["prog", "a\u00a0b"])
+            assert t_nbsp == "prog (1 arg): a\\u00a0b", t_nbsp
+            t_sp = vk._exec_target(["prog", "a b"])
+            assert t_sp == "prog (1 arg): a b", t_sp
+            assert t_nbsp != t_sp
+            assert vk._escape_arg("同步 文件 🚀") == "同步 文件 🚀"
+            assert vk._exec_target(["python", "C:\\Users\\PC\\x.py"]) == "python (1 arg): C:\\\\Users\\\\PC\\\\x.py"
+            # combining marks / precomposed letters stay as printable text (documented known limit)
+            assert vk._escape_arg("e\u0301") == "e\u0301" and vk._escape_arg("\u00e9") == "\u00e9"
+            assert vk._exec_target(["prog", "A" * 30 + "\u00a0" + "B" * 40]) == "prog (1 arg): " + "A" * 30 + "…(+41 chars)"
+            assert vk._exec_target(["prog", "A" * 26 + "\u00a0" + "B" * 40]) == "prog (1 arg): " + "A" * 26 + "\\u00a0…(+40 chars)"
+            ok("non-ASCII spaces (U+00A0, U+1680, U+2000-200A, U+202F, U+205F, U+3000) escaped; ASCII space / CJK / emoji untouched")
+
     print("== Tk dialog: eye icon, clipboard (paste yes; copy/cut off in masked fields) ==")
     try:
         import tkinter as tk

@@ -69,7 +69,7 @@ import sys
 import unicodedata
 from pathlib import Path
 
-VERSION = "1.3.6"
+VERSION = "1.3.7"
 # VaultKit's own exit codes live in a reserved 200+ block; the exec child's code passes through.
 EXIT_BAD_PASSWORD = 200   # wrong master password after 3 attempts, or modified ciphertext
 EXIT_CANCELLED = 201      # dialog Cancel / Save not clicked / interrupted
@@ -1181,7 +1181,13 @@ _INVISIBLE_RANGES = (
 
 
 def _needs_escape(ch: str) -> bool:
-    if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+    cat = unicodedata.category(ch)
+    if cat in ("Cc", "Cf", "Zl", "Zp"):
+        return True
+    # Non-ASCII space separators (no-break space U+00A0, U+2000-U+200A, U+3000, ...)
+    # look like plain spaces in a dialog, so a different argument would look identical.
+    # Only the ASCII space U+0020 stays as it is.
+    if cat == "Zs" and ch != " ":
         return True
     cp = ord(ch)
     return any(lo <= cp <= hi for lo, hi in _INVISIBLE_RANGES)
@@ -1210,12 +1216,17 @@ def _escape_arg(arg: str) -> str:
 
     - A literal backslash becomes \\, so the six characters \u202e (backslash u 2 0 2 e)
       can no longer be confused with a real U+202E character (shown as \u202e).
-    - Invisible / formatting characters -- Unicode categories Cc, Cf, Zl, Zp plus the
-      Default_Ignorable ranges and BRAILLE PATTERN BLANK -- are shown as \uXXXX (or
-      \UXXXXXXXX above U+FFFF).
-    - Everything else (spaces, CJK, emoji bases, ...) is unchanged, no length cap.
+    - Invisible / formatting characters -- Unicode categories Cc, Cf, Zl, Zp,
+      non-ASCII space separators (Zs: U+00A0, U+2000-U+200A, U+202F, U+205F,
+      U+3000, ...), plus the Default_Ignorable ranges and BRAILLE PATTERN BLANK --
+      are shown as \uXXXX (or \UXXXXXXXX above U+FFFF).
+    - Everything else (the ASCII space U+0020, other printable characters, CJK,
+      emoji bases, ...) is unchanged, no length cap.
     The mapping is injective: the original argument can be recovered from the display
-    (\\ -> \, \uXXXX / \UXXXXXXXX -> that code point).
+    (\\ -> \, \uXXXX / \UXXXXXXXX -> that code point). Known limit: printable
+    look-alikes (combining marks such as e + U+0301 vs precomposed é, or homoglyph
+    letters) are NOT escaped, because escaping them would break normal text in many
+    scripts; they can still render alike.
     """
     return "".join(_escape_units(arg))
 
