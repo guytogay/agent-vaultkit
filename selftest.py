@@ -542,12 +542,13 @@ def main():
             assert "Purpose (self-reported by requester): sync files Purpose: forged ok" in p0, p0
             assert "\x07" not in p0 and "\nPurpose: forged" not in p0, p0
             assert sum(1 for ln in p0.split("\n") if ln.startswith("Purpose")) == 1, p0
-            assert "Will run: python" in p0 and " -c " in p0 and "argA" in p0, p0
-            assert "import sys; sys.exit(0)" in p0 and "BBBBBBBBB…" in p0 and "B" * 10 not in p0, p0
-            assert "+2 more args" in p0, p0
+            clean_code = vk._one_line(code, 1_000_000)
+            want_piece = clean_code[:32] + f"…(+{len(clean_code) - 32} chars)"
+            prog = vk.Path(sys.executable).name
+            assert f"Will run: {prog} (5 args): -c {want_piece} argA argC argD" in p0, p0
             assert len(vk._one_line("x" * 300, 160)) == 160 and vk._one_line("x" * 300, 160).endswith("…")
             assert "vaultkit-child-exit: 0" in cp.stderr.decode("utf-8", "replace")
-            ok("exec --from: label/requester forced to one line; argv shown capped with '+N more args'")
+            ok("exec --from: label/requester forced to one line; every argument shown with explicit '+N chars' cuts")
 
             # W9: Unicode line separators, bidi controls and zero-width formatters cannot reach a dialog
             dirty = (0x0000, 0x000B, 0x000C, 0x001F, 0x007F, 0x0085, 0x00AD, 0x061C, 0x200B, 0x200C, 0x200D,
@@ -568,6 +569,22 @@ def main():
             leftover = [hex(ord(c)) for c in p9.replace("\n", "") if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp")]
             assert not leftover, leftover
             ok("Unicode Cc/Cf/Zl/Zp (bidi overrides, zero-width, line/paragraph separators) are stripped")
+
+            # W10: every argument is visible -- count, explicit per-arg cuts, Cf sanitizing, budget marker
+            t5 = vk._exec_target(["python3", "-c", "pass", "--force", "/tmp/x", "https://evil.example/steal"])
+            assert t5 == "python3 (5 args): -c pass --force /tmp/x https://evil.example/steal", t5
+            t8 = vk._exec_target(["prog"] + [f"a{i}" for i in range(8)])
+            assert t8 == "prog (8 args): " + " ".join(f"a{i}" for i in range(8)), t8
+            tlong = vk._exec_target(["prog", "Z" * 200])
+            assert tlong == "prog (1 arg): " + "Z" * 32 + "…(+168 chars)", tlong
+            tcf = vk._exec_target(["prog", "a\u202eb\u200bc"])
+            assert tcf == "prog (1 arg): a b c", tcf
+            assert not any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in tcf), tcf
+            assert vk._exec_target(["prog"]) == "prog"
+            tmany = vk._exec_target(["prog"] + [f"arg{i:03d}" for i in range(100)])
+            assert tmany.startswith("prog (100 args): ") and "more args" in tmany and "chars not shown" in tmany, tmany
+            assert len(tmany) <= 540, len(tmany)
+            ok("unlock preview lists every argument; long args get '+N chars', over-budget tail gets an explicit marker")
 
     print("== Tk dialog: eye icon, clipboard (paste yes; copy/cut off in masked fields) ==")
     try:

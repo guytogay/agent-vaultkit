@@ -69,7 +69,7 @@ import sys
 import unicodedata
 from pathlib import Path
 
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 # VaultKit's own exit codes live in a reserved 200+ block; the exec child's code passes through.
 EXIT_BAD_PASSWORD = 200   # wrong master password after 3 attempts, or modified ciphertext
 EXIT_CANCELLED = 201      # dialog Cancel / Save not clicked / interrupted
@@ -1127,17 +1127,43 @@ def cmd_capture(a) -> int:
     return 0
 
 
-def _exec_target(cmd: list[str], per_arg: int = 36, shown_args: int = 3) -> str:
-    """What exec is about to run, shown on the unlock dialog: program + first args, sanitized,
-    each arg capped and the tail summarised as '+N more args'."""
-    tokens = [_one_line(Path(cmd[0]).name or cmd[0], per_arg)]
-    for arg in cmd[1:1 + shown_args]:
-        tokens.append(_one_line(arg, per_arg) or '""')
-    text = " ".join(tokens)
-    extra = len(cmd) - 1 - shown_args
-    if extra > 0:
-        text += f" … (+{extra} more arg{'s' if extra != 1 else ''})"
-    return text
+def _arg_text(arg: str, per_arg: int = 32) -> str:
+    """One sanitized argument for the unlock preview; long ones are cut with an explicit
+    '…(+N chars)' marker so the human sees that characters were hidden."""
+    s = _one_line(arg, 1_000_000)
+    if not s:
+        return '""'
+    if len(s) <= per_arg:
+        return s
+    return s[:per_arg] + f"…(+{len(s) - per_arg} chars)"
+
+
+def _exec_target(cmd: list[str], per_arg: int = 32, max_total: int = 480) -> str:
+    """What exec is about to run, shown on the unlock dialog.
+
+    Shows the program, the number of arguments and every argument. Each argument is
+    sanitized to one line (_one_line) and, if longer than per_arg, cut with an explicit
+    '…(+N chars)' marker. Only when the whole preview would exceed max_total are the
+    remaining arguments replaced by one explicit '… (+K more args, +M chars not shown)'
+    marker -- arguments are never dropped silently.
+    """
+    prog = _one_line(Path(cmd[0]).name or cmd[0], per_arg + 8) or '""'
+    args = cmd[1:]
+    if not args:
+        return prog
+    pieces = [_arg_text(a, per_arg) for a in args]
+    head = f"{prog} ({len(args)} arg{'s' if len(args) != 1 else ''}):"
+    out = head
+    used = len(head)
+    for i, piece in enumerate(pieces):
+        if used + 1 + len(piece) <= max_total:
+            out += " " + piece
+            used += 1 + len(piece)
+            continue
+        rest = pieces[i:]
+        out += f" … (+{len(rest)} more arg{'s' if len(rest) != 1 else ''}, {sum(len(p) for p in rest)} chars not shown)"
+        break
+    return out
 
 
 def cmd_exec(a) -> int:
