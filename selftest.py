@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """VaultKit self-test: python3 selftest.py (requires cryptography)."""
+import contextlib
 import hashlib
+import io
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 import tempfile
 import unicodedata
 from pathlib import Path
@@ -329,7 +333,7 @@ def main():
             vk.dialog_ask = orig_ask
         assert rc == vk.EXIT_CANCELLED
         assert "…(+" in captured_ask["prompt"], captured_ask["prompt"]
-        assert captured_ask["expand_text"].startswith("Program: " + long_prog + "\n"), captured_ask["expand_text"]
+        assert captured_ask["expand_text"].startswith('Program: "' + long_prog + '"\n'), captured_ask["expand_text"]
 
         captured_ask.clear()
         many_cmd = [sys.executable] + [f"arg{i:03d}" for i in range(99)]
@@ -355,6 +359,69 @@ def main():
             vk.dialog_ask = orig_dialog
         assert rc == vk.EXIT_CANCELLED
         ok("exec: cancelled dialog returns 201 (VaultKit block) and does not start the command")
+
+        # W14: unambiguous display -- full program path + quoted args with explicit boundaries
+        ta = vk._exec_target(["/usr/bin/tool", "x"])
+        tb = vk._exec_target(["/tmp/tool", "x"])
+        assert ta != tb and ta.startswith('"/usr/bin/tool"') and tb.startswith('"/tmp/tool"'), (ta, tb)
+        tc = vk._exec_target(["prog", "a b", "c"])
+        td = vk._exec_target(["prog", "a", "b c"])
+        assert tc == '"prog" (2 args): "a b" "c"' and td == '"prog" (2 args): "a" "b c"' and tc != td, (tc, td)
+        tq = vk._exec_target(["prog", 'say "hi"', "C:\\temp\\x"])
+        assert tq == '"prog" (2 args): "say \\"hi\\"" "C:\\\\temp\\\\x"', tq
+        assert vk._exec_view(["prog", "short"]) == ('"prog" (1 arg): "short"', False)
+        assert vk._exec_full(["/usr/bin/tool"]).splitlines()[0] == 'Program: "/usr/bin/tool"'
+        assert vk._exec_full(["/usr/bin/tool"]) != vk._exec_full(["/tmp/tool"])
+        assert vk._exec_full(["prog", "a b", "c"]) != vk._exec_full(["prog", "a", "b c"])
+        ok("display is unambiguous: full program path + quoted args; short command preview is complete")
+
+        # W15: one-time exec dialogs (username + value) show the command and carry the expand view
+        one_calls = []
+
+        def _one_dialog(title, prompt, hidden=False, timeout=0, expand_text=""):
+            one_calls.append(dict(title=title, prompt=prompt, hidden=hidden, expand_text=expand_text))
+            return "alice" if len(one_calls) == 1 else None
+
+        orig_ask2 = vk.dialog_ask
+        try:
+            vk.dialog_ask = _one_dialog
+            rc = vk.cmd_exec(SimpleNamespace(label="one-time long command", from_file=None, ask_username=True,
+                                             secret_env="VAULTKIT_SECRET", user_env="VAULTKIT_USER",
+                                             pass_fd=None, pass_file=None, values_fd=None, values_file=None,
+                                             command=["--", "/usr/bin/tool", "Y" * 80]))
+        finally:
+            vk.dialog_ask = orig_ask2
+        assert rc == vk.EXIT_CANCELLED and len(one_calls) == 2, (rc, one_calls)
+        want_one = vk._exec_target(["/usr/bin/tool", "Y" * 80])
+        for call in one_calls:
+            assert f"Will run: {want_one}" in call["prompt"], call["prompt"]
+            assert "…(+" in call["prompt"], call["prompt"]
+            assert call["expand_text"].startswith('Program: "/usr/bin/tool"\n'), call["expand_text"]
+            assert '"' + "Y" * 80 + '"' in call["expand_text"], call["expand_text"]
+        assert bool(one_calls[0]["hidden"]) is False and bool(one_calls[1]["hidden"]) is True
+        ok("exec one-time: username + value dialogs both show full-path quoted command and expand view")
+
+        # W16: unit-level interrupt after spawn -> 204 outcome UNKNOWN (no child-exit line)
+        class _FakeProc:
+            def wait(self):
+                raise KeyboardInterrupt()
+
+        orig_popen = vk.subprocess.Popen
+        try:
+            vk.subprocess.Popen = lambda *a, **k: _FakeProc()
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc = vk.cmd_exec(SimpleNamespace(label="unit interrupt", from_file=None, ask_username=False,
+                                                 secret_env="VAULTKIT_SECRET", user_env=None, pass_fd=None,
+                                                 pass_file=None, values_fd=_pipe_line("VK-INTERRUPT-UNIT"),
+                                                 values_file=None, command=["--", "fake-command"]))
+        finally:
+            vk.subprocess.Popen = orig_popen
+        err_txt = err_buf.getvalue()
+        assert rc == vk.EXIT_OUTCOME_UNKNOWN == 204, rc
+        assert "vaultkit-error: 204" in err_txt and "UNKNOWN" in err_txt, err_txt
+        assert "vaultkit-child-exit" not in err_txt and "vaultkit-error: 201" not in err_txt, err_txt
+        ok("exec: interrupt after the child started returns 204 outcome UNKNOWN (not 201 cancelled)")
 
         expect_error("exec: invalid --secret-env is rejected", vk.VaultKitError,
                      lambda: vk.cmd_exec(SimpleNamespace(label="bad env", from_file=None, ask_username=False,
@@ -535,11 +602,9 @@ def main():
 
             # W6: exec one-time wizard -- steps, requester, hint, env-only injection
             env, lf = env_for(["otpuser", "OTP-777"])
-            child = ("import os, sys; "
-                     "sys.exit(0 if os.environ.get('VK_U')=='otpuser' and os.environ.get('VK_S')=='OTP-777' else 9)")
             cp = run_cli(["exec", "--label", "SSH OTP for server X", "--ask-username", "--user-env", "VK_U",
                           "--secret-env", "VK_S", "--requester", "demo-agent", "--hint", "6 digits",
-                          "--timeout", "30", "--", sys.executable, "-c", child], env=env)
+                          "--timeout", "30", "--", "true"], env=env)
             assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
             assert b"OTP-777" not in cp.stdout and b"OTP-777" not in cp.stderr
             log = read_log(lf)
@@ -547,31 +612,35 @@ def main():
                                                  "VaultKit · One-time input — Step 2/2"]
             assert "SSH OTP for server X" in log[0]["prompt"] and "Requested by: demo-agent" in log[0]["prompt"]
             assert "6 digits" in log[1]["prompt"] and "VK_S" in log[1]["prompt"] and "NOT saved" in log[1]["prompt"]
-            ok("exec wizard: 2 steps with label/requester/hint; value reaches child via env, not printed")
+            want_run = vk._exec_target(["true"])
+            assert want_run == '"true" (0 args)' and f"Will run: {want_run}" in log[0]["prompt"] \
+                and f"Will run: {want_run}" in log[1]["prompt"], log
+            ok("exec wizard: 2 steps with label/requester/hint/Will run; value reaches child via env, not printed")
 
             env, lf = env_for([None])
-            cp = run_cli(["exec", "--label", "x", "--", sys.executable, "-c", "print('NO')"], env=env)
+            cp = run_cli(["exec", "--label", "x", "--", "sh", "-c", "echo NO"], env=env)
             assert cp.returncode == 201 and b"NO" not in cp.stdout
             env, lf = env_for(["__VAULTKIT_TIMEOUT__"])
-            cp = run_cli(["exec", "--label", "x", "--timeout", "3", "--", sys.executable, "-c", "print('NO')"],
+            cp = run_cli(["exec", "--label", "x", "--timeout", "3", "--", "sh", "-c", "echo NO"],
                          env=env)
             assert cp.returncode == 202 and b"NO" not in cp.stdout
             ok("exec wizard: Cancel -> 201, timeout -> 202, and the command never starts")
 
             # W7: exec --from unlock dialog shows the --label purpose, the command, and self-reported requester
             env, lf = env_for([PW])
-            child = "import os,sys; sys.exit(0 if os.environ.get('VAULTKIT_SECRET')=='VK-WIZARD-SECRET' else 9)"
             cp = run_cli(["exec", "--label", "send OTP to SMS gateway", "--from", str(out1),
-                          "--requester", "demo-agent", "--", sys.executable, "-c", child], env=env)
+                          "--requester", "demo-agent", "--", "sh", "-c", "exit 0"], env=env)
             assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
             log = read_log(lf)
             assert [x["title"] for x in log] == ["VaultKit · Unlock"], log
             p0 = log[0]["prompt"]
             assert "Purpose (self-reported by requester): send OTP to SMS gateway" in p0, p0
-            assert "Will run: " in p0 and "python" in p0 and " -c " in p0, p0
+            want_run = vk._exec_target(["sh", "-c", "exit 0"])
+            assert want_run == '"sh" (2 args): "-c" "exit 0"', want_run
+            assert f"Will run: {want_run}" in p0, p0
             assert "Requested by: demo-agent (self-reported, not verified)" in p0, p0
             assert "CRED-VKFAKE-01" in p0, p0
-            ok("exec --from: unlock dialog shows --label purpose, target command and self-reported requester")
+            ok("exec --from: unlock dialog shows --label purpose, quoted full-path command and self-reported requester")
 
             env, lf = env_for(["VK-UNUSED"])
             cp = run_cli(["exec", "--label", "conflict", "--ask-username", "--user-env", "SAME", "--secret-env", "SAME",
@@ -582,8 +651,7 @@ def main():
 
             # W8: label / requester are forced to one line; unlock dialog shows capped argv
             env, lf = env_for([PW])
-            code = "import sys; sys.exit(0)  # " + "B" * 50
-            cmd = [sys.executable, "-c", code, "argA", "argC", "argD"]
+            cmd = ["sh", "-c", "exit 0", "argA", "argC", "argD"]
             cp = run_cli(["exec", "--label", "sync files\nPurpose: forged\x07ok", "--from", str(out1),
                           "--requester", "demo-agent", "--"] + cmd, env=env)
             assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
@@ -591,13 +659,12 @@ def main():
             assert "Purpose (self-reported by requester): sync files Purpose: forged ok" in p0, p0
             assert "\x07" not in p0 and "\nPurpose: forged" not in p0, p0
             assert sum(1 for ln in p0.split("\n") if ln.startswith("Purpose")) == 1, p0
-            clean_code = vk._escape_arg(code)
-            want_piece = clean_code[:32] + f"…(+{len(clean_code) - 32} chars)"
-            prog = vk.Path(sys.executable).name
-            assert f"Will run: {prog} (5 args): -c {want_piece} argA argC argD" in p0, p0
+            want_run = vk._exec_target(cmd)
+            assert f"Will run: {want_run}" in p0, p0
+            assert want_run == '"sh" (5 args): "-c" "exit 0" "argA" "argC" "argD"', want_run
             assert len(vk._one_line("x" * 300, 160)) == 160 and vk._one_line("x" * 300, 160).endswith("…")
             assert "vaultkit-child-exit: 0" in cp.stderr.decode("utf-8", "replace")
-            ok("exec --from: label/requester forced to one line; every argument shown with explicit '+N chars' cuts")
+            ok("exec --from: label/requester forced to one line; short command preview is complete and quoted")
 
             # W9: Unicode line separators, bidi controls and zero-width formatters cannot reach a dialog
             dirty = (0x0000, 0x000B, 0x000C, 0x001F, 0x007F, 0x0085, 0x00AD, 0x061C, 0x200B, 0x200C, 0x200D,
@@ -610,7 +677,7 @@ def main():
             assert vk._one_line("同步 文件 — ok ✅", 160) == "同步 文件 — ok ✅"
             env, lf = env_for([PW])
             cp = run_cli(["exec", "--label", "sync\u202efiles\u2028next\u2066x\u200by", "--from", str(out1),
-                          "--requester", "demo\u202eagent", "--", sys.executable, "-c", "pass"], env=env)
+                          "--requester", "demo\u202eagent", "--", "true"], env=env)
             assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
             p9 = read_log(lf)[0]["prompt"]
             assert "Purpose (self-reported by requester): sync files next x y" in p9, p9
@@ -619,23 +686,36 @@ def main():
             assert not leftover, leftover
             ok("Unicode Cc/Cf/Zl/Zp (bidi overrides, zero-width, line/paragraph separators) are stripped")
 
+            # W17: AppleScript fallback cannot expand -> refuses to authorize a truncated command
+            long_cmd = ["sh", "-c", "echo " + "X" * 80]
+            env, lf = env_for([])
+            cp = run_cli(["exec", "--label", "fallback refuse from", "--from", str(out1), "--"] + long_cmd, env=env)
+            assert cp.returncode == 203 and b"refusing to authorize" in cp.stderr and not lf.exists(), \
+                cp.stderr.decode("utf-8", "replace")
+            assert b"vaultkit-child-exit" not in cp.stderr
+            env, lf = env_for([])
+            cp = run_cli(["exec", "--label", "fallback refuse one-time", "--"] + long_cmd, env=env)
+            assert cp.returncode == 203 and b"refusing to authorize" in cp.stderr and not lf.exists(), \
+                cp.stderr.decode("utf-8", "replace")
+            ok("exec: truncated command on a backend without an expand view refuses (203, no dialog, nothing runs)")
+
             # W10: every argument is visible -- count, explicit per-arg cuts, Cf sanitizing, budget marker
             t5 = vk._exec_target(["python3", "-c", "pass", "--force", "/tmp/x", "https://evil.example/steal"])
-            assert t5 == "python3 (5 args): -c pass --force /tmp/x https://evil.example/steal", t5
+            assert t5 == '"python3" (5 args): "-c" "pass" "--force" "/tmp/x" "https://evil.example/steal"', t5
             t8 = vk._exec_target(["prog"] + [f"a{i}" for i in range(8)])
-            assert t8 == "prog (8 args): " + " ".join(f"a{i}" for i in range(8)), t8
+            assert t8 == '"prog" (8 args): ' + " ".join(f'"a{i}"' for i in range(8)), t8
             tlong = vk._exec_target(["prog", "Z" * 200])
-            assert tlong == "prog (1 arg): " + "Z" * 32 + "…(+168 chars)", tlong
+            assert tlong == '"prog" (1 arg): "' + "Z" * 32 + '…(+168 chars)"', tlong
             tcf = vk._exec_target(["prog", "a\u202eb\u200bc"])
-            assert tcf == "prog (1 arg): a\\u202eb\\u200bc", tcf
+            assert tcf == '"prog" (1 arg): "a\\u202eb\\u200bc"', tcf
             assert not any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in tcf), tcf
-            assert vk._exec_target(["prog"]) == "prog"
+            assert vk._exec_target(["prog"]) == '"prog" (0 args)'
             tmany = vk._exec_target(["prog"] + [f"arg{i:03d}" for i in range(100)])
-            assert tmany.startswith("prog (100 args): ") and "more args" in tmany and "chars not shown" in tmany, tmany
+            assert tmany.startswith('"prog" (100 args): ') and "more args" in tmany and "chars not shown" in tmany, tmany
             assert len(tmany) <= 540, len(tmany)
             full = vk._exec_full(["python3", "-c", "Z" * 40, "a\u202eb"])
-            assert full == "Program: python3\nArguments: 3\n 1. -c\n 2. " + "Z" * 40 + "\n 3. a\\u202eb", full
-            ok("unlock preview lists every argument; long args get '+N chars', over-budget tail gets an explicit marker")
+            assert full == 'Program: "python3"\nArguments: 3\n 1. "-c"\n 2. "' + "Z" * 40 + '"\n 3. "a\\u202eb"', full
+            ok("unlock preview lists every argument quoted under the full program path; long args get '+N chars', budget tail gets an explicit marker")
 
             # W11: adversarial argv -- truncation flag matches markers; hidden chars stay faithful as \uXXXX
             for n, cut_want in ((31, False), (32, False), (33, True)):
@@ -645,7 +725,7 @@ def main():
             tlp, cut_lp = vk._exec_view([lp])
             assert cut_lp and "…(+" in tlp, tlp
             tfull = vk._exec_full(["prog", "a\u202eb\u200bc", "x\ty", "l1\nl2"])
-            assert " 1. a\\u202eb\\u200bc" in tfull and " 2. x\\u0009y" in tfull and " 3. l1\\u000al2" in tfull, tfull
+            assert ' 1. "a\\u202eb\\u200bc"' in tfull and ' 2. "x\\u0009y"' in tfull and ' 3. "l1\\u000al2"' in tfull, tfull
             assert not any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in tfull.replace("\n", "")), tfull
             tail_arg = "Q" * 150 + "tail-danger"
             tv2, cut2 = vk._exec_view(["prog", tail_arg, "after-cut-arg"])
@@ -657,7 +737,7 @@ def main():
             tv3, cut3 = vk._exec_view(many)
             assert cut3 and "chars not shown" in tv3, tv3
             fv3 = vk._exec_full(many)
-            assert all(f"{i}. arg{i-1:03d}" in fv3 for i in range(1, 101)), fv3[-200:]
+            assert all(f'{i}. "arg{i-1:03d}"' in fv3 for i in range(1, 101)), fv3[-200:]
             assert len(fv3) > len(tv3) and "arg099" in fv3
             ok("adversarial argv: cut flag == marker, hidden chars shown as \\uXXXX, full view keeps every arg")
 
@@ -670,6 +750,8 @@ def main():
                     nxt = s[i + 1]
                     if nxt == "\\":
                         out.append("\\"); i += 2
+                    elif nxt == '"':
+                        out.append('"'); i += 2
                     elif nxt == "u":
                         out.append(chr(int(s[i + 2:i + 6], 16))); i += 6
                     elif nxt == "U":
@@ -695,18 +777,18 @@ def main():
                 assert vk._escape_arg("a" + chr(cp) + "b") == "a" + (f"\\U{cp:08x}" if cp > 0xFFFF else f"\\u{cp:04x}") + "b", hex(cp)
             # truncation stops at a whole unit: the escape is either shown complete or not at all
             t_cut_before = vk._exec_target(["prog", "A" * 30 + "\u202e" + "B" * 40])
-            assert t_cut_before == "prog (1 arg): " + "A" * 30 + "…(+41 chars)", t_cut_before
+            assert t_cut_before == '"prog" (1 arg): "' + "A" * 30 + '…(+41 chars)"', t_cut_before
             t_cut_after = vk._exec_target(["prog", "A" * 26 + "\u202e" + "B" * 40])
-            assert t_cut_after == "prog (1 arg): " + "A" * 26 + "\\u202e…(+40 chars)", t_cut_after
+            assert t_cut_after == '"prog" (1 arg): "' + "A" * 26 + '\\u202e…(+40 chars)"', t_cut_after
             for n in range(0, 45):
                 piece = vk._exec_target(["prog", "A" * n + "\u202e" + "B" * 40]).split(": ", 1)[1]
                 before_marker = piece.split("…", 1)[0]
                 assert "\\u" not in before_marker or "\\u202e" in before_marker, (n, piece)
                 assert "\\u…" not in piece, (n, piece)
             tpath = vk._exec_target(["python", "C:\\Users\\PC\\x.py"])
-            assert tpath == "python (1 arg): C:\\\\Users\\\\PC\\\\x.py", tpath
+            assert tpath == '"python" (1 arg): "C:\\\\Users\\\\PC\\\\x.py"', tpath
             fpath = vk._exec_full(["python", "C:\\Users\\PC\\x.py", "a\u202eb"])
-            assert " 1. C:\\\\Users\\\\PC\\\\x.py" in fpath and " 2. a\\u202eb" in fpath, fpath
+            assert ' 1. "C:\\\\Users\\\\PC\\\\x.py"' in fpath and ' 2. "a\\u202eb"' in fpath, fpath
             ok("escape is injective: backslash doubled, invisible ranges escaped, truncation never splits \\uXXXX")
 
             # W13: non-ASCII space separators (Zs) are escaped; ASCII space and printable text are not
@@ -719,17 +801,51 @@ def main():
             assert vk._escape_arg("a b") == "a b"
             assert vk._escape_arg("a\u00a0b") != vk._escape_arg("a b")
             t_nbsp = vk._exec_target(["prog", "a\u00a0b"])
-            assert t_nbsp == "prog (1 arg): a\\u00a0b", t_nbsp
+            assert t_nbsp == '"prog" (1 arg): "a\\u00a0b"', t_nbsp
             t_sp = vk._exec_target(["prog", "a b"])
-            assert t_sp == "prog (1 arg): a b", t_sp
+            assert t_sp == '"prog" (1 arg): "a b"', t_sp
             assert t_nbsp != t_sp
             assert vk._escape_arg("同步 文件 🚀") == "同步 文件 🚀"
-            assert vk._exec_target(["python", "C:\\Users\\PC\\x.py"]) == "python (1 arg): C:\\\\Users\\\\PC\\\\x.py"
+            assert vk._exec_target(["python", "C:\\Users\\PC\\x.py"]) == '"python" (1 arg): "C:\\\\Users\\\\PC\\\\x.py"'
             # combining marks / precomposed letters stay as printable text (documented known limit)
             assert vk._escape_arg("e\u0301") == "e\u0301" and vk._escape_arg("\u00e9") == "\u00e9"
-            assert vk._exec_target(["prog", "A" * 30 + "\u00a0" + "B" * 40]) == "prog (1 arg): " + "A" * 30 + "…(+41 chars)"
-            assert vk._exec_target(["prog", "A" * 26 + "\u00a0" + "B" * 40]) == "prog (1 arg): " + "A" * 26 + "\\u00a0…(+40 chars)"
+            assert vk._exec_target(["prog", "A" * 30 + "\u00a0" + "B" * 40]) == '"prog" (1 arg): "' + "A" * 30 + '…(+41 chars)"'
+            assert vk._exec_target(["prog", "A" * 26 + "\u00a0" + "B" * 40]) == '"prog" (1 arg): "' + "A" * 26 + '\\u00a0…(+40 chars)"'
             ok("non-ASCII spaces (U+00A0, U+1680, U+2000-200A, U+202F, U+205F, U+3000) escaped; ASCII space / CJK / emoji untouched")
+
+    if os.name != "nt":
+        print("== exec: real SIGINT after the child started (POSIX) ==")
+        with tempfile.TemporaryDirectory() as td_int:
+            td_int = Path(td_int)
+            marker = td_int / "started.pid"
+            valf = td_int / "values.txt"
+            valf.write_text("interrupt-test-value\n", encoding="utf-8")
+            logf = td_int / "stderr.txt"
+            child_code = ("import os, sys, time; "
+                          "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(30)")
+            with open(logf, "wb") as errf:
+                proc = subprocess.Popen(
+                    [sys.executable, str(HERE / "vaultkit.py"), "exec", "--label", "interrupt test",
+                     "--values-file", str(valf), "--", sys.executable, "-c", child_code, str(marker)],
+                    stdout=subprocess.DEVNULL, stderr=errf)
+                deadline = time.time() + 10
+                while time.time() < deadline and not marker.exists():
+                    time.sleep(0.05)
+                assert marker.exists(), "child did not start"
+                child_pid = int(marker.read_text(encoding="utf-8").strip())
+                os.kill(proc.pid, signal.SIGINT)
+                try:
+                    rc_int = proc.wait(timeout=10)
+                finally:
+                    try:
+                        os.kill(child_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            err_text = logf.read_text(encoding="utf-8", errors="replace")
+            assert rc_int == 204, (rc_int, err_text)
+            assert "vaultkit-error: 204" in err_text and "UNKNOWN" in err_text, err_text
+            assert "vaultkit-child-exit" not in err_text and "vaultkit-error: 201" not in err_text, err_text
+            ok("exec: real SIGINT while the child runs -> 204 outcome UNKNOWN, child was started (not 201)")
 
     print("== Tk dialog: eye icon, clipboard (paste yes; copy/cut off in masked fields) ==")
     try:

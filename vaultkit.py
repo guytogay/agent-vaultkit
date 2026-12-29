@@ -44,11 +44,18 @@ Notes:
 Exit codes (VaultKit's own outcomes use 200+, so they never collide with an ordinary child
 command result; an exec child's exit code is passed through unchanged):
   200 wrong password (after 3 attempts) or modified ciphertext
-  201 cancelled by the human / Save not clicked / interrupted
+  201 cancelled before any command was started / Save not clicked
   202 a dialog timed out (--timeout)
   203 VaultKit error before the command ran or before anything was written
   exec only: once the command starts, vaultkit exits with the command's own exit code
              (128+N if the command was killed by signal N); 0 means the command succeeded.
+  204 exec only: the command was started and then interrupted (e.g. Ctrl+C); its result is
+             UNKNOWN and it may still be running -- verify before retrying. Nothing is
+             claimed as "cancelled"; no vaultkit-child-exit line is printed.
+  exec command display: the full program argv[0] and every argument (double-quoted with
+  explicit boundaries) are shown before the secret is requested, in every exec mode; if
+  the preview is truncated the Tk dialog offers 'Show full command', and a backend that
+  cannot show it (AppleScript fallback) refuses to authorize (203) instead of proceeding.
   stderr machine lines: VaultKit's own failures print "vaultkit-error: <code> — <reason>";
   whenever the exec command ran, stderr ends with "vaultkit-child-exit: <code> (...)";
   use these lines (not the exit code alone) to tell the two phases apart, because a
@@ -69,12 +76,13 @@ import sys
 import unicodedata
 from pathlib import Path
 
-VERSION = "1.3.7"
+VERSION = "1.4.0"
 # VaultKit's own exit codes live in a reserved 200+ block; the exec child's code passes through.
 EXIT_BAD_PASSWORD = 200   # wrong master password after 3 attempts, or modified ciphertext
 EXIT_CANCELLED = 201      # dialog Cancel / Save not clicked / interrupted
 EXIT_TIMEOUT = 202        # a dialog timed out (--timeout)
 EXIT_ERROR = 203          # VaultKit error (usage, IO, target exists, command not found, ...)
+EXIT_OUTCOME_UNKNOWN = 204  # exec only: the command was started, then interrupted; result UNKNOWN
 ARMOR_BEGIN = "-----BEGIN VAULTKIT MESSAGE-----"
 ARMOR_END = "-----END VAULTKIT MESSAGE-----"
 MAX_INPUT = 2 * 1024 * 1024  # 2 MiB
@@ -660,9 +668,16 @@ def dialog_ask(title: str, prompt: str, hidden: bool = False, timeout: int = 0, 
 
     macOS: a small Tk window with an inline eye icon when tkinter is usable,
     otherwise the built-in AppleScript dialog (text Show/Hide buttons; no expand view).
-    expand_text is shown behind a 'Show full command' toggle in the Tk dialog.
+    expand_text is shown behind a 'Show full command' toggle in the Tk dialog. If the
+    preview was truncated and the backend cannot show expand_text (AppleScript fallback),
+    VaultKit refuses to ask for authorization instead of showing an incomplete command.
     """
+    no_full = ("refusing to authorize: the command preview is truncated and this dialog backend "
+               "cannot show the full command (the AppleScript fallback has no expandable view); "
+               "use a session where the Tk dialog is available")
     if sys.platform == "darwin" and _dialog_backend() == "osascript":
+        if expand_text:
+            raise VaultKitError(no_full)
         return _osascript_ask(title, prompt, hidden=hidden, timeout=timeout)
     try:
         return _tk_dialog(title, prompt, hidden=hidden, ok_label="OK", timeout=timeout,
@@ -670,6 +685,8 @@ def dialog_ask(title: str, prompt: str, hidden: bool = False, timeout: int = 0, 
     except _TkUnavailable:
         if sys.platform != "darwin":
             raise
+        if expand_text:
+            raise VaultKitError(no_full)
         return _osascript_ask(title, prompt, hidden=hidden, timeout=timeout)
 
 
@@ -1193,15 +1210,18 @@ def _needs_escape(ch: str) -> bool:
     return any(lo <= cp <= hi for lo, hi in _INVISIBLE_RANGES)
 
 
-def _escape_units(arg: str) -> list[str]:
-    """Split an argument into display units: one plain character, '\\\\', or one escape.
+def _quote_units(arg: str) -> list[str]:
+    r"""Split an argument into display units for a quoted string.
 
-    Keeping escapes as whole units lets the preview truncate at a unit boundary, so it
-    never cuts a \\uXXXX escape in half.
+    Each unit is one printable character, \" (quote), \\ (backslash), or one \uXXXX
+    escape for invisible / formatting / non-ASCII space characters. Keeping escapes
+    as whole units lets the preview truncate at a unit boundary, never inside an escape.
     """
     units = []
     for ch in str(arg or ""):
-        if ch == "\\":
+        if ch == '"':
+            units.append('\\"')
+        elif ch == "\\":
             units.append("\\\\")
         elif _needs_escape(ch):
             cp = ord(ch)
@@ -1212,10 +1232,10 @@ def _escape_units(arg: str) -> list[str]:
 
 
 def _escape_arg(arg: str) -> str:
-    r"""Argument text for the unlock preview / full view, faithful AND unambiguous.
+    r"""Escaped content of an argument (without the surrounding quotes).
 
-    - A literal backslash becomes \\, so the six characters \u202e (backslash u 2 0 2 e)
-      can no longer be confused with a real U+202E character (shown as \u202e).
+    - \" for a literal double quote and \\ for a literal backslash, so quotes and
+      backslashes can no longer blur the boundary between two arguments.
     - Invisible / formatting characters -- Unicode categories Cc, Cf, Zl, Zp,
       non-ASCII space separators (Zs: U+00A0, U+2000-U+200A, U+202F, U+205F,
       U+3000, ...), plus the Default_Ignorable ranges and BRAILLE PATTERN BLANK --
@@ -1223,23 +1243,29 @@ def _escape_arg(arg: str) -> str:
     - Everything else (the ASCII space U+0020, other printable characters, CJK,
       emoji bases, ...) is unchanged, no length cap.
     The mapping is injective: the original argument can be recovered from the display
-    (\\ -> \, \uXXXX / \UXXXXXXXX -> that code point). Known limit: printable
+    (\\ -> \, \" -> ", \uXXXX / \UXXXXXXXX -> that code point). Known limit: printable
     look-alikes (combining marks such as e + U+0301 vs precomposed é, or homoglyph
     letters) are NOT escaped, because escaping them would break normal text in many
     scripts; they can still render alike.
     """
-    return "".join(_escape_units(arg))
+    return "".join(_quote_units(arg))
 
 
-def _arg_text(arg: str, per_arg: int = 32) -> str:
-    """One escaped argument for the unlock preview; long ones are cut at a whole unit
-    (never inside an escape) with '…(+N chars)' counting the hidden original characters."""
-    units = _escape_units(arg)
-    s = "".join(units)
-    if not s:
-        return '""'
-    if len(s) <= per_arg:
-        return s
+def _quote_arg(arg: str) -> str:
+    """One argument with explicit boundaries: always double-quoted."""
+    return '"' + _escape_arg(arg) + '"'
+
+
+def _quoted_preview(arg: str, per_arg: int = 32) -> tuple[str, bool]:
+    """Quoted argument for the compact preview; long ones are cut at a whole unit
+    (never inside an escape) with '…(+N chars)' inside the quotes counting hidden
+    original characters. Returns (text, was_truncated)."""
+    units = _quote_units(arg)
+    raw = "".join(units)
+    if not raw:
+        return '""', False
+    if len(raw) <= per_arg:
+        return '"' + raw + '"', False
     shown, width = [], 0
     for u in units:
         if width + len(u) > per_arg:
@@ -1248,28 +1274,29 @@ def _arg_text(arg: str, per_arg: int = 32) -> str:
         width += len(u)
     if not shown:                       # a single unit longer than the budget
         shown = units[:1]
-    return "".join(shown) + f"…(+{len(units) - len(shown)} chars)"
+    hidden = len(units) - len(shown)
+    return '"' + "".join(shown) + f'…(+{hidden} chars)"', True
 
 
 def _exec_view(cmd: list[str], per_arg: int = 32, max_total: int = 480) -> tuple[str, bool]:
-    """Build the unlock preview and report whether anything was cut.
+    """Build the exec command preview and report whether anything was cut.
 
-    Returns (text, truncated). truncated is True whenever the program name or any
-    argument was shortened, or the total-budget marker was added -- the expand toggle
-    is driven by this boolean, not by parsing the preview text.
+    Format: "<full program argv[0]>" (N args): "<arg1>" "<arg2>" ...
+    The program is shown as given (full path when the caller passed one, never just its
+    basename), every argument is double-quoted with escapes so boundaries are explicit
+    (["a b","c"] and ["a","b c"] look different), and a short command's preview is the
+    complete command. Returns (text, truncated); truncated is True whenever the program,
+    any argument, or the total budget was cut -- the expand toggle is driven by this
+    boolean, not by parsing the preview text.
     """
-    raw_prog = Path(cmd[0]).name or cmd[0]
-    prog_clean = _escape_arg(raw_prog) or '""'
-    prog = _arg_text(raw_prog, per_arg + 8)
-    truncated = prog != prog_clean
+    prog, truncated = _quoted_preview(cmd[0], per_arg + 8)
     args = cmd[1:]
     if not args:
-        return prog, truncated
+        return f"{prog} (0 args)", truncated
     pieces = []
     for a in args:
-        piece = _arg_text(a, per_arg)
-        if piece != (_escape_arg(a) or '""'):
-            truncated = True
+        piece, cut = _quoted_preview(a, per_arg)
+        truncated = truncated or cut
         pieces.append(piece)
     head = f"{prog} ({len(args)} arg{'s' if len(args) != 1 else ''}):"
     out = head
@@ -1287,22 +1314,22 @@ def _exec_view(cmd: list[str], per_arg: int = 32, max_total: int = 480) -> tuple
 
 
 def _exec_target(cmd: list[str], per_arg: int = 32, max_total: int = 480) -> str:
-    """What exec is about to run, shown on the unlock dialog (the compact preview)."""
+    """What exec is about to run, shown on the dialog (the compact preview)."""
     return _exec_view(cmd, per_arg, max_total)[0]
 
 
 def _exec_full(cmd: list[str]) -> str:
-    r"""Full sanitized command behind the unlock preview, for the 'Show full command' view.
+    r"""Full escaped command behind the preview, for the 'Show full command' view.
 
-    Every part goes through _escape_arg (backslashes doubled; invisible / formatting
-    characters shown as visible \uXXXX escapes), with no length cap, one numbered
-    argument per line, so nothing in the real command is hidden or silently changed.
+    The complete program argv[0] and every argument, each double-quoted with the same
+    quoting as the preview (no length cap), one numbered argument per line, so nothing
+    in the real command is hidden, split ambiguously or silently changed.
     """
-    prog = _escape_arg(cmd[0]) or '""'
     args = cmd[1:]
-    lines = [f"Program: {prog}", f"Arguments: {len(args)}" + ("" if args else " (none)")]
+    lines = [f"Program: {_quote_arg(cmd[0])}",
+             f"Arguments: {len(args)}" + ("" if args else " (none)")]
     for i, arg in enumerate(args, 1):
-        lines.append(f"{i:>2}. {_escape_arg(arg) or chr(34) * 2}")
+        lines.append(f"{i:>2}. {_quote_arg(arg)}")
     return "\n".join(lines)
 
 
@@ -1329,14 +1356,14 @@ def cmd_exec(a) -> int:
     hint = _one_line(getattr(a, "hint", "") or "", 120)
     label = _one_line(getattr(a, "label", "") or "", 160)
     head = [f"Requested by: {requester} (self-reported, not verified)" if requester else ""]
+    target_text, cut = _exec_view(cmd)
+    expand = _exec_full(cmd) if cut else ""
     username = None
     if a.from_file:
         env_obj = parse_envelope(_read_cipher_text(a.from_file))
         if _has_pass_channel(a):
             data = decrypt_envelope(env_obj, _read_password(a))
         else:
-            target_text, cut = _exec_view(cmd)
-            expand = _exec_full(cmd) if cut else ""
             data = ask_unlock_decrypt(env_obj, requester=requester, timeout=timeout,
                                       purpose=label, target=target_text, expand_text=expand)
             if data is None:
@@ -1367,9 +1394,11 @@ def cmd_exec(a) -> int:
                 while True:
                     prompt = _dlg_body(
                         f"Step {step}/{total}", *head, notice, label,
+                        f"Will run: {target_text}",
                         f"Enter the username for this one-time use. NOT saved; passed only as ${a.user_env}.",
                     )
-                    u = dialog_ask(_dlg_title("One-time input", step, total), prompt, hidden=False, timeout=timeout)
+                    u = dialog_ask(_dlg_title("One-time input", step, total), prompt, hidden=False,
+                                   timeout=timeout, expand_text=expand)
                     if u is None:
                         _diag(EXIT_CANCELLED, "Cancelled. Nothing was saved and no command was started.")
                         return EXIT_CANCELLED
@@ -1383,10 +1412,12 @@ def cmd_exec(a) -> int:
             while True:
                 prompt = _dlg_body(
                     f"Step {step}/{total}", *head, notice, label, hint,
+                    f"Will run: {target_text}",
                     f"Enter the one-time value. NOT saved; passed only to the launched command as ${senv}.",
                     "Do not paste this into chat.",
                 )
-                secret = dialog_ask(_dlg_title("One-time input", step, total), prompt, hidden=True, timeout=timeout)
+                secret = dialog_ask(_dlg_title("One-time input", step, total), prompt, hidden=True,
+                                    timeout=timeout, expand_text=expand)
                 if secret is None:
                     _diag(EXIT_CANCELLED, "Cancelled. Nothing was saved and no command was started.")
                     return EXIT_CANCELLED
@@ -1403,13 +1434,29 @@ def cmd_exec(a) -> int:
             raise VaultKitError(f"--user-env {a.user_env} needs a username (use --ask-username, --from a record with username, or --username)")
         child_env[a.user_env] = username
     print(f"vaultkit: running command with secret in ${senv} (value not printed)", file=sys.stderr)
+    proc = None
     try:
-        cp = subprocess.run(cmd, env=child_env)
-    except FileNotFoundError as exc:
-        raise VaultKitError(f"command not found: {cmd[0]}") from exc
+        try:
+            proc = subprocess.Popen(cmd, env=child_env)
+        except FileNotFoundError as exc:
+            raise VaultKitError(f"command not found: {cmd[0]}") from exc
+        except OSError as exc:
+            raise VaultKitError(f"could not start command: {exc}") from exc
+        raw_rc = proc.wait()
+    except KeyboardInterrupt:
+        if proc is None:
+            # No child was started: this is a pre-execution cancel (201).
+            _diag(EXIT_CANCELLED, "Cancelled before the command was started. Nothing was run.")
+            return EXIT_CANCELLED
+        # The child was already started. Do NOT report 201 "nothing ran": its effect is
+        # unknown and it may still be running, so the caller must verify before retrying.
+        _diag(EXIT_OUTCOME_UNKNOWN,
+              "the command was started and then interrupted; its result is UNKNOWN"
+              " (it may still be running) — verify its effect before retrying")
+        return EXIT_OUTCOME_UNKNOWN
     # The command ran: its own exit code is the result. A machine-readable line is always
     # printed so callers can tell "the command returned N" from a VaultKit failure.
-    rc = cp.returncode if cp.returncode >= 0 else 128 - cp.returncode
+    rc = raw_rc if raw_rc >= 0 else 128 - raw_rc
     _child_exit_line(rc)
     return rc
 
