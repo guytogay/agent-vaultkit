@@ -661,6 +661,54 @@ def main():
             assert len(fv3) > len(tv3) and "arg099" in fv3
             ok("adversarial argv: cut flag == marker, hidden chars shown as \\uXXXX, full view keeps every arg")
 
+            # W12: escape injectivity -- backslash doubled, invisible ranges, atomic truncation
+            def _unescape(s):
+                out, i = [], 0
+                while i < len(s):
+                    if s[i] != "\\":
+                        out.append(s[i]); i += 1; continue
+                    nxt = s[i + 1]
+                    if nxt == "\\":
+                        out.append("\\"); i += 2
+                    elif nxt == "u":
+                        out.append(chr(int(s[i + 2:i + 6], 16))); i += 6
+                    elif nxt == "U":
+                        out.append(chr(int(s[i + 2:i + 10], 16))); i += 10
+                    else:
+                        raise AssertionError(("bad escape", s[i:i + 8]))
+                return "".join(out)
+
+            lit = "C:\\temp\\u202e"
+            real = "C:\\temp" + "\u202e"
+            assert vk._escape_arg(lit) == "C:\\\\temp\\\\u202e", vk._escape_arg(lit)
+            assert vk._escape_arg(real) == "C:\\\\temp\\u202e", vk._escape_arg(real)
+            assert vk._escape_arg(lit) != vk._escape_arg(real)
+            samples = [lit, real, "a\\\\b", "a\\u202eb", "x\\ty", "l1\\nl2", "同步 🚀 ✅ 🔑 ❤️",
+                       "a\u2800b", "\u3164", "\u115f", "\u034f", "\u180b", "\u2065", "\ufff0", "\U000e0100",
+                       "plain path /tmp/ok", "quote \" and ' and `", "tab\there"]
+            for sample in samples:
+                esc = vk._escape_arg(sample)
+                assert _unescape(esc) == sample, (sample, esc, _unescape(esc))
+            assert vk._escape_arg("❤️") == "❤\\ufe0f", vk._escape_arg("❤️")
+            assert vk._escape_arg("同步 文件 🚀") == "同步 文件 🚀"
+            for cp in (0xFE0F, 0xFE0E, 0x2800, 0x3164, 0x115F, 0x034F, 0x180B, 0x2065, 0xFFF0, 0xE0100):
+                assert vk._escape_arg("a" + chr(cp) + "b") == "a" + (f"\\U{cp:08x}" if cp > 0xFFFF else f"\\u{cp:04x}") + "b", hex(cp)
+            # truncation stops at a whole unit: the escape is either shown complete or not at all
+            t_cut_before = vk._exec_target(["prog", "A" * 30 + "\u202e" + "B" * 40])
+            assert t_cut_before == "prog (1 arg): " + "A" * 30 + "…(+41 chars)", t_cut_before
+            t_cut_after = vk._exec_target(["prog", "A" * 26 + "\u202e" + "B" * 40])
+            assert t_cut_after == "prog (1 arg): " + "A" * 26 + "\\u202e…(+40 chars)", t_cut_after
+            for n in range(0, 45):
+                piece = vk._exec_target(["prog", "A" * n + "\u202e" + "B" * 40]).split(": ", 1)[1]
+                before_marker = piece.split("…", 1)[0]
+                assert "\\u" not in before_marker or "\\u202e" in before_marker, (n, piece)
+                assert "\\u…" not in piece, (n, piece)
+            tpath = vk._exec_target(["python", "C:\\Users\\PC\\x.py"])
+            assert tpath == "python (1 arg): C:\\\\Users\\\\PC\\\\x.py", tpath
+            fpath = vk._exec_full(["python", "C:\\Users\\PC\\x.py", "a\u202eb"])
+            assert " 1. C:\\\\Users\\\\PC\\\\x.py" in fpath and " 2. a\\u202eb" in fpath, fpath
+            ok("escape is injective: backslash doubled, invisible ranges escaped, truncation never splits \\uXXXX")
+
     print("== Tk dialog: eye icon, clipboard (paste yes; copy/cut off in masked fields) ==")
     try:
         import tkinter as tk

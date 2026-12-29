@@ -69,7 +69,7 @@ import sys
 import unicodedata
 from pathlib import Path
 
-VERSION = "1.3.5"
+VERSION = "1.3.6"
 # VaultKit's own exit codes live in a reserved 200+ block; the exec child's code passes through.
 EXIT_BAD_PASSWORD = 200   # wrong master password after 3 attempts, or modified ciphertext
 EXIT_CANCELLED = 201      # dialog Cancel / Save not clicked / interrupted
@@ -1167,34 +1167,77 @@ def cmd_capture(a) -> int:
     return 0
 
 
-def _escape_arg(arg: str) -> str:
-    r"""Argument text for the unlock preview / full view, keeping it faithful to argv.
+# Code points that are visually empty or ignorable but are not in categories Cc/Cf/Zl/Zp:
+# the Unicode Default_Ignorable_Code_Point ranges (Hangul fillers, variation selectors,
+# Mongolian free variation selectors, tag characters, ...) plus BRAILLE PATTERN BLANK,
+# which looks like an ordinary space. They are escaped like control characters so a
+# "blank looking" argument cannot hide anything.
+_INVISIBLE_RANGES = (
+    (0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
+    (0x2060, 0x206F), (0x2800, 0x2800), (0x3164, 0x3164), (0xFE00, 0xFE0F),
+    (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
 
-    Invisible / formatting characters (Unicode categories Cc, Cf, Zl, Zp: newlines, tabs,
-    bidi overrides, zero-width joiners, ...) are shown as visible escapes (\uXXXX, or
-    \UXXXXXXXX above U+FFFF) instead of being turned into spaces, so the human sees
-    exactly which hidden characters are in the argument. Nothing else is changed:
-    spaces, CJK and emoji stay as they are, and no length cap is applied.
+
+def _needs_escape(ch: str) -> bool:
+    if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+        return True
+    cp = ord(ch)
+    return any(lo <= cp <= hi for lo, hi in _INVISIBLE_RANGES)
+
+
+def _escape_units(arg: str) -> list[str]:
+    """Split an argument into display units: one plain character, '\\\\', or one escape.
+
+    Keeping escapes as whole units lets the preview truncate at a unit boundary, so it
+    never cuts a \\uXXXX escape in half.
     """
-    out = []
+    units = []
     for ch in str(arg or ""):
-        if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+        if ch == "\\":
+            units.append("\\\\")
+        elif _needs_escape(ch):
             cp = ord(ch)
-            out.append(f"\\u{cp:04x}" if cp <= 0xFFFF else f"\\U{cp:08x}")
+            units.append(f"\\u{cp:04x}" if cp <= 0xFFFF else f"\\U{cp:08x}")
         else:
-            out.append(ch)
-    return "".join(out)
+            units.append(ch)
+    return units
+
+
+def _escape_arg(arg: str) -> str:
+    r"""Argument text for the unlock preview / full view, faithful AND unambiguous.
+
+    - A literal backslash becomes \\, so the six characters \u202e (backslash u 2 0 2 e)
+      can no longer be confused with a real U+202E character (shown as \u202e).
+    - Invisible / formatting characters -- Unicode categories Cc, Cf, Zl, Zp plus the
+      Default_Ignorable ranges and BRAILLE PATTERN BLANK -- are shown as \uXXXX (or
+      \UXXXXXXXX above U+FFFF).
+    - Everything else (spaces, CJK, emoji bases, ...) is unchanged, no length cap.
+    The mapping is injective: the original argument can be recovered from the display
+    (\\ -> \, \uXXXX / \UXXXXXXXX -> that code point).
+    """
+    return "".join(_escape_units(arg))
 
 
 def _arg_text(arg: str, per_arg: int = 32) -> str:
-    """One escaped argument for the unlock preview; long ones are cut with an explicit
-    '…(+N chars)' marker so the human sees that characters were hidden."""
-    s = _escape_arg(arg)
+    """One escaped argument for the unlock preview; long ones are cut at a whole unit
+    (never inside an escape) with '…(+N chars)' counting the hidden original characters."""
+    units = _escape_units(arg)
+    s = "".join(units)
     if not s:
         return '""'
     if len(s) <= per_arg:
         return s
-    return s[:per_arg] + f"…(+{len(s) - per_arg} chars)"
+    shown, width = [], 0
+    for u in units:
+        if width + len(u) > per_arg:
+            break
+        shown.append(u)
+        width += len(u)
+    if not shown:                       # a single unit longer than the budget
+        shown = units[:1]
+    return "".join(shown) + f"…(+{len(units) - len(shown)} chars)"
 
 
 def _exec_view(cmd: list[str], per_arg: int = 32, max_total: int = 480) -> tuple[str, bool]:
@@ -1240,9 +1283,9 @@ def _exec_target(cmd: list[str], per_arg: int = 32, max_total: int = 480) -> str
 def _exec_full(cmd: list[str]) -> str:
     r"""Full sanitized command behind the unlock preview, for the 'Show full command' view.
 
-    Every part goes through _escape_arg (invisible / formatting characters shown as
-    visible \uXXXX escapes), with no length cap, one numbered argument per line, so
-    nothing in the real command is hidden or silently changed.
+    Every part goes through _escape_arg (backslashes doubled; invisible / formatting
+    characters shown as visible \uXXXX escapes), with no length cap, one numbered
+    argument per line, so nothing in the real command is hidden or silently changed.
     """
     prog = _escape_arg(cmd[0]) or '""'
     args = cmd[1:]
