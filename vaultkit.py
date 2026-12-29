@@ -69,7 +69,7 @@ import sys
 import unicodedata
 from pathlib import Path
 
-VERSION = "1.3.3"
+VERSION = "1.3.4"
 # VaultKit's own exit codes live in a reserved 200+ block; the exec child's code passes through.
 EXIT_BAD_PASSWORD = 200   # wrong master password after 3 attempts, or modified ciphertext
 EXIT_CANCELLED = 201      # dialog Cancel / Save not clicked / interrupted
@@ -431,13 +431,16 @@ def _set_window_icon(root, tk):
 
 
 def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "OK",
-               timeout: int = 0, has_entry: bool = True, allow_copy: bool = True):
+               timeout: int = 0, has_entry: bool = True, allow_copy: bool = True,
+               expand_text: str = ""):
     """Tk dialog: text field with an inline eye icon (click to show/hide), Cancel / OK buttons.
 
     Returns the typed text (or True for a message box) on OK, None on cancel;
     raises DialogTimeout on timeout and _TkUnavailable when Tk cannot be used.
     allow_copy=False removes Copy / Cut (menu and shortcuts) and keeps only Paste /
     Select All, so a password cannot be (accidentally) left in the clipboard history.
+    expand_text adds a 'Show full command' toggle with a read-only scrollable view of
+    that text (collapsed by default; the window is clamped to the screen height).
     """
     _ensure_tcl_env()
     try:
@@ -579,6 +582,22 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
             ent.bind("<FocusIn>", _focus_in)
             ent.bind("<FocusOut>", _focus_out)
 
+        exp_btn = exp_holder = None
+        if expand_text:
+            exp_btn = tk.Button(body, bd=0, relief="flat", highlightthickness=0, bg=bg, fg=focus,
+                                activeforeground=focus, cursor="hand2", font=_font(12),
+                                text=f"▸ Show full command ({len(expand_text)} chars)")
+            exp_btn.pack(anchor="w", pady=(8, 0))
+            exp_holder = tk.Frame(body, bg=bg)
+            exp_txt = tk.Text(exp_holder, height=9, width=46, wrap="word", font=_font(11),
+                              bd=1, relief="solid", bg="#ffffff", fg=fg, padx=8, pady=6)
+            exp_sb = tk.Scrollbar(exp_holder, orient="vertical", command=exp_txt.yview)
+            exp_txt.configure(yscrollcommand=exp_sb.set)
+            exp_txt.insert("1.0", expand_text)
+            exp_txt.configure(state="disabled")
+            exp_sb.pack(side="right", fill="y")
+            exp_txt.pack(side="left", fill="both", expand=True)
+
         bar = tk.Frame(body, bg=bg)
         bar.pack(fill="x", pady=(12, 0))
         tk.Button(bar, text=ok_label, width=9, font=_font(13), command=_ok).pack(side="right")
@@ -593,10 +612,29 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
 
         root.update_idletasks()
         w = 500
-        h = max(root.winfo_reqheight(), 140)
+        screen_h = root.winfo_screenheight()
+        max_h = max(200, screen_h - 80)     # keep the window (and its buttons) on screen
         x = max(0, (root.winfo_screenwidth() - w) // 2)
-        y = max(0, (root.winfo_screenheight() - h) // 3)
-        root.geometry(f"{w}x{h}+{x}+{y}")
+        y = max(0, (screen_h - max(root.winfo_reqheight(), 140)) // 3)
+        root.geometry(f"{w}x{min(max(root.winfo_reqheight(), 140), max_h)}+{x}+{y}")
+
+        if exp_btn is not None:
+            exp_state = {"open": False}
+
+            def _toggle_full(event=None):
+                if exp_state["open"]:
+                    exp_holder.pack_forget()
+                    exp_btn.config(text=f"▸ Show full command ({len(expand_text)} chars)")
+                else:
+                    exp_holder.pack(fill="both", expand=False, pady=(6, 0), before=bar)
+                    exp_btn.config(text="▾ Hide full command")
+                exp_state["open"] = not exp_state["open"]
+                root.update_idletasks()
+                hh = min(max(root.winfo_reqheight(), 140), max_h)
+                yy = max(0, min(y, screen_h - hh - 40))
+                root.geometry(f"{w}x{hh}+{x}+{yy}")
+
+            exp_btn.config(command=_toggle_full)
         root.lift()
         root.focus_force()
         if ent is not None:
@@ -617,17 +655,18 @@ def _dialog_backend() -> str:
     return (os.environ.get("VAULTKIT_DIALOG_BACKEND") or "").strip().lower()
 
 
-def dialog_ask(title: str, prompt: str, hidden: bool = False, timeout: int = 0):
+def dialog_ask(title: str, prompt: str, hidden: bool = False, timeout: int = 0, expand_text: str = ""):
     """One text field. Returns the typed string, or None if the human cancelled.
 
     macOS: a small Tk window with an inline eye icon when tkinter is usable,
-    otherwise the built-in AppleScript dialog (text Show/Hide buttons).
+    otherwise the built-in AppleScript dialog (text Show/Hide buttons; no expand view).
+    expand_text is shown behind a 'Show full command' toggle in the Tk dialog.
     """
     if sys.platform == "darwin" and _dialog_backend() == "osascript":
         return _osascript_ask(title, prompt, hidden=hidden, timeout=timeout)
     try:
         return _tk_dialog(title, prompt, hidden=hidden, ok_label="OK", timeout=timeout,
-                          has_entry=True, allow_copy=not hidden)
+                          has_entry=True, allow_copy=not hidden, expand_text=expand_text)
     except _TkUnavailable:
         if sys.platform != "darwin":
             raise
@@ -832,7 +871,7 @@ def ask_new_password(requester: str = "", timeout: int = 0, step: int = 0, total
 
 
 def ask_unlock_decrypt(env: dict, requester: str = "", timeout: int = 0, attempts: int = DIALOG_ATTEMPTS,
-                       purpose: str = "", target: str = ""):
+                       purpose: str = "", target: str = "", expand_text: str = ""):
     """Ask for the master password until it decrypts env. None on cancel; raises BadPassword after attempts.
 
     Shows why the unlock is requested: purpose (for exec, the --label), the command about to
@@ -848,7 +887,7 @@ def ask_unlock_decrypt(env: dict, requester: str = "", timeout: int = 0, attempt
             f"Will run: {target}" if target else ""]
     for i in range(attempts):
         prompt = _dlg_body(*head, notice, f"Enter the master password to unlock {env['cred_id']}.")
-        pw = dialog_ask("VaultKit · Unlock", prompt, hidden=True, timeout=timeout)
+        pw = dialog_ask("VaultKit · Unlock", prompt, hidden=True, timeout=timeout, expand_text=expand_text)
         if pw is None:
             return None
         try:
@@ -1166,6 +1205,20 @@ def _exec_target(cmd: list[str], per_arg: int = 32, max_total: int = 480) -> str
     return out
 
 
+def _exec_full(cmd: list[str]) -> str:
+    """Full sanitized command behind the unlock preview, for the 'Show full command' view.
+
+    Every argument goes through _one_line with no length cap (Cc/Cf/Zl/Zp still become
+    spaces), one numbered argument per line, so nothing in the real command is hidden.
+    """
+    prog = _one_line(cmd[0], 1_000_000) or '""'
+    args = cmd[1:]
+    lines = [f"Program: {prog}", f"Arguments: {len(args)}" + ("" if args else " (none)")]
+    for i, arg in enumerate(args, 1):
+        lines.append(f"{i:>2}. {_one_line(arg, 1_000_000) or chr(34) * 2}")
+    return "\n".join(lines)
+
+
 def cmd_exec(a) -> int:
     """Run a command with a secret injected through the environment (never argv)."""
     cmd = list(a.command or [])
@@ -1195,8 +1248,10 @@ def cmd_exec(a) -> int:
         if _has_pass_channel(a):
             data = decrypt_envelope(env_obj, _read_password(a))
         else:
+            target_text = _exec_target(cmd)
+            expand = _exec_full(cmd) if ("…(+" in target_text or "chars not shown" in target_text) else ""
             data = ask_unlock_decrypt(env_obj, requester=requester, timeout=timeout,
-                                      purpose=label, target=_exec_target(cmd))
+                                      purpose=label, target=target_text, expand_text=expand)
             if data is None:
                 _diag(EXIT_CANCELLED, "Cancelled. Nothing was saved and no command was started.")
                 return EXIT_CANCELLED

@@ -296,6 +296,28 @@ def main():
         assert b"VK-CAPTURE-SECRET-2026" not in cp.stdout and b"VK-CAPTURE-SECRET-2026" not in cp.stderr
         ok("exec (--from): stored record is unlocked by password and injected via env only")
 
+        orig_ask = vk.dialog_ask
+        captured_ask = {}
+
+        def _capture_ask(title, prompt, hidden=False, timeout=0, expand_text=""):
+            captured_ask.update(title=title, prompt=prompt, hidden=hidden, expand_text=expand_text)
+            return None
+
+        try:
+            vk.dialog_ask = _capture_ask
+            rc = vk.cmd_exec(SimpleNamespace(label="long command", from_file=str(cap_out), ask_username=False,
+                                             secret_env="VAULTKIT_SECRET", user_env=None, pass_fd=None,
+                                             values_fd=None,
+                                             command=["--", sys.executable, "-c", "Y" * 100, "tail-danger"]))
+        finally:
+            vk.dialog_ask = orig_ask
+        assert rc == vk.EXIT_CANCELLED
+        assert "(3 args):" in captured_ask["prompt"] and "…(+" in captured_ask["prompt"], captured_ask["prompt"]
+        full_ask = captured_ask["expand_text"]
+        assert full_ask.startswith("Program: ") and "Arguments: 3" in full_ask, full_ask
+        assert "Y" * 100 in full_ask and "tail-danger" in full_ask and "…(+" not in full_ask, full_ask
+        ok("exec --from: truncated preview hands the full sanitized command to the unlock dialog")
+
         orig_dialog = vk.dialog_ask
         try:
             vk.dialog_ask = lambda *a, **k: None
@@ -584,6 +606,8 @@ def main():
             tmany = vk._exec_target(["prog"] + [f"arg{i:03d}" for i in range(100)])
             assert tmany.startswith("prog (100 args): ") and "more args" in tmany and "chars not shown" in tmany, tmany
             assert len(tmany) <= 540, len(tmany)
+            full = vk._exec_full(["python3", "-c", "Z" * 40, "a\u202eb"])
+            assert full == "Program: python3\nArguments: 3\n 1. -c\n 2. " + "Z" * 40 + "\n 3. a b", full
             ok("unlock preview lists every argument; long args get '+N chars', over-budget tail gets an explicit marker")
 
     print("== Tk dialog: eye icon, clipboard (paste yes; copy/cut off in masked fields) ==")
@@ -721,6 +745,60 @@ def main():
             tk.Tk.wait_window = orig_wait
         assert val2 == "plain-user" and seen_plain.get("labels") == ["Cut", "Copy", "Paste", None, "Select All"], seen_plain
         ok("Tk plain dialog: Cut / Copy / Paste / Select All menu intact for non-secret fields")
+
+        # expandable full command view: collapsed by default, toggle shows the exact sanitized text
+        full_text = vk._exec_full(["python3", "-c", "X" * 200 + "; rm -rf /tmp/probe_vk", "tail-danger"])
+        seen_exp = {}
+
+        def _driver_expand(self, window=None):
+            def act():
+                def widgets(cls):
+                    out = []
+
+                    def walk(w):
+                        for c in w.winfo_children():
+                            if isinstance(c, cls):
+                                out.append(c)
+                            walk(c)
+
+                    walk(self)
+                    return out
+
+                btns = widgets(tk.Button)
+                exp_btn = [b for b in btns if "Show full command" in b.cget("text")][0]
+                seen_exp["btn_visible"] = bool(exp_btn.winfo_ismapped())
+                seen_exp["texts_collapsed"] = sum(1 for t in widgets(tk.Text) if t.winfo_ismapped())
+                exp_btn.invoke()
+                self.update()
+                shown = [t for t in widgets(tk.Text) if t.winfo_ismapped()]
+                seen_exp["text_shown"] = len(shown) == 1 and shown[0].get("1.0", "end-1c") == full_text
+                seen_exp["btn_text_open"] = exp_btn.cget("text")
+                ok_btn = [b for b in btns if b.cget("text") == "OK"][0]
+                seen_exp["ok_visible_open"] = bool(ok_btn.winfo_ismapped())
+                seen_exp["height_open"] = self.winfo_height()
+                exp_btn.invoke()
+                self.update()
+                seen_exp["texts_closed"] = sum(1 for t in widgets(tk.Text) if t.winfo_ismapped())
+                seen_exp["ok_visible_closed"] = bool(ok_btn.winfo_ismapped())
+                exp_btn.invoke()
+                self.update()
+                ok_btn.invoke()
+
+            self.after(80, act)
+            orig_wait(self, window)
+
+        tk.Tk.wait_window = _driver_expand
+        try:
+            val3 = vk._tk_dialog("t", "Will run: python3 (3 args)...", hidden=True, ok_label="OK",
+                                 timeout=15, has_entry=True, allow_copy=False, expand_text=full_text)
+        finally:
+            tk.Tk.wait_window = orig_wait
+        assert val3 == "", (val3, seen_exp)
+        assert seen_exp.get("btn_visible") and seen_exp.get("texts_collapsed") == 0, seen_exp
+        assert seen_exp.get("text_shown") and "Hide full command" in seen_exp.get("btn_text_open", ""), seen_exp
+        assert seen_exp.get("ok_visible_open") and seen_exp.get("ok_visible_closed"), seen_exp
+        assert seen_exp.get("texts_closed") == 0 and seen_exp.get("height_open", 0) >= 200, seen_exp
+        ok("Tk unlock dialog: 'Show full command' expands to the exact sanitized text; buttons stay visible")
 
     print(f"\nAll passed: {len(PASSED)} checks")
     return 0
