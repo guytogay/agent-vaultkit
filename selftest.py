@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -547,6 +548,26 @@ def main():
             assert len(vk._one_line("x" * 300, 160)) == 160 and vk._one_line("x" * 300, 160).endswith("…")
             assert "vaultkit-child-exit: 0" in cp.stderr.decode("utf-8", "replace")
             ok("exec --from: label/requester forced to one line; argv shown capped with '+N more args'")
+
+            # W9: Unicode line separators, bidi controls and zero-width formatters cannot reach a dialog
+            dirty = (0x0000, 0x000B, 0x000C, 0x001F, 0x007F, 0x0085, 0x00AD, 0x061C, 0x200B, 0x200C, 0x200D,
+                     0x200E, 0x200F, 0x2028, 0x2029, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+                     0x2060, 0x2066, 0x2067, 0x2068, 0x2069)
+            for cp in dirty:
+                s1 = vk._one_line("A" + chr(cp) + "B")
+                assert s1 == "A B", (hex(cp), s1)
+                assert all(unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp") for c in s1), hex(cp)
+            assert vk._one_line("同步 文件 — ok ✅", 160) == "同步 文件 — ok ✅"
+            env, lf = env_for([PW])
+            cp = run_cli(["exec", "--label", "sync\u202efiles\u2028next\u2066x\u200by", "--from", str(out1),
+                          "--requester", "demo\u202eagent", "--", sys.executable, "-c", "pass"], env=env)
+            assert cp.returncode == 0, cp.stderr.decode("utf-8", "replace")
+            p9 = read_log(lf)[0]["prompt"]
+            assert "Purpose (self-reported by requester): sync files next x y" in p9, p9
+            assert "Requested by: demo agent (self-reported, not verified)" in p9, p9
+            leftover = [hex(ord(c)) for c in p9.replace("\n", "") if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp")]
+            assert not leftover, leftover
+            ok("Unicode Cc/Cf/Zl/Zp (bidi overrides, zero-width, line/paragraph separators) are stripped")
 
     print("== Tk dialog: eye icon, clipboard (paste yes; copy/cut off in masked fields) ==")
     try:

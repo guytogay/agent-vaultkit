@@ -66,9 +66,10 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 # VaultKit's own exit codes live in a reserved 200+ block; the exec child's code passes through.
 EXIT_BAD_PASSWORD = 200   # wrong master password after 3 attempts, or modified ciphertext
 EXIT_CANCELLED = 201      # dialog Cancel / Save not clicked / interrupted
@@ -654,8 +655,16 @@ def _dlg_body(*lines: str) -> str:
 
 
 def _one_line(text, limit: int = 120) -> str:
-    """Make caller-supplied text safe for a dialog line: no newlines / control chars, capped length."""
-    s = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or ""))
+    """Make caller-supplied text safe for a dialog line.
+
+    Every character in Unicode category Cc (control), Cf (format: bidi overrides, zero-width
+    joiners, soft hyphen, ...), Zl (line separator) or Zp (paragraph separator) becomes a
+    space, runs of whitespace collapse to one space, and the result is capped at `limit`
+    characters (with a trailing ellipsis). So no input can start a new dialog line, flip
+    text direction, or hide characters.
+    """
+    s = "".join(" " if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") else ch
+                for ch in str(text or ""))
     s = re.sub(r"\s+", " ", s).strip()
     return s if len(s) <= limit else s[: limit - 1].rstrip() + "…"
 
