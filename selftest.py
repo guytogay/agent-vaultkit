@@ -403,6 +403,7 @@ def main():
 
         # W16: unit-level interrupt after spawn -> 204 outcome UNKNOWN (no child-exit line)
         class _FakeProc:
+            pid = 4242
             def wait(self):
                 raise KeyboardInterrupt()
 
@@ -420,8 +421,9 @@ def main():
         err_txt = err_buf.getvalue()
         assert rc == vk.EXIT_OUTCOME_UNKNOWN == 204, rc
         assert "vaultkit-error: 204" in err_txt and "UNKNOWN" in err_txt, err_txt
+        assert "4242" in err_txt and "SIGINT" in err_txt, err_txt
         assert "vaultkit-child-exit" not in err_txt and "vaultkit-error: 201" not in err_txt, err_txt
-        ok("exec: interrupt after the child started returns 204 outcome UNKNOWN (not 201 cancelled)")
+        ok("exec: interrupt after the child started returns 204 outcome UNKNOWN with pid/signal (not 201)")
 
         expect_error("exec: invalid --secret-env is rejected", vk.VaultKitError,
                      lambda: vk.cmd_exec(SimpleNamespace(label="bad env", from_file=None, ask_username=False,
@@ -814,38 +816,48 @@ def main():
             ok("non-ASCII spaces (U+00A0, U+1680, U+2000-200A, U+202F, U+205F, U+3000) escaped; ASCII space / CJK / emoji untouched")
 
     if os.name != "nt":
-        print("== exec: real SIGINT after the child started (POSIX) ==")
-        with tempfile.TemporaryDirectory() as td_int:
-            td_int = Path(td_int)
-            marker = td_int / "started.pid"
-            valf = td_int / "values.txt"
-            valf.write_text("interrupt-test-value\n", encoding="utf-8")
-            logf = td_int / "stderr.txt"
-            child_code = ("import os, sys, time; "
-                          "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(30)")
-            with open(logf, "wb") as errf:
-                proc = subprocess.Popen(
-                    [sys.executable, str(HERE / "vaultkit.py"), "exec", "--label", "interrupt test",
-                     "--values-file", str(valf), "--", sys.executable, "-c", child_code, str(marker)],
-                    stdout=subprocess.DEVNULL, stderr=errf)
-                deadline = time.time() + 10
-                while time.time() < deadline and not marker.exists():
-                    time.sleep(0.05)
-                assert marker.exists(), "child did not start"
-                child_pid = int(marker.read_text(encoding="utf-8").strip())
-                os.kill(proc.pid, signal.SIGINT)
-                try:
-                    rc_int = proc.wait(timeout=10)
-                finally:
+        print("== exec: real signals after the child started (POSIX) ==")
+
+        def _signal_probe(sig, want_name):
+            import tempfile as _tf
+            with _tf.TemporaryDirectory() as td_sig:
+                td_sig = Path(td_sig)
+                marker = td_sig / "started.pid"
+                valf = td_sig / "values.txt"
+                valf.write_text("signal-probe-value\n", encoding="utf-8")
+                logf = td_sig / "stderr.txt"
+                child_code = ("import os, sys, time; "
+                              "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(30)")
+                with open(logf, "wb") as errf:
+                    proc = subprocess.Popen(
+                        [sys.executable, str(HERE / "vaultkit.py"), "exec", "--label", "signal probe",
+                         "--values-file", str(valf), "--", sys.executable, "-c", child_code, str(marker)],
+                        stdout=subprocess.DEVNULL, stderr=errf)
+                    deadline = time.time() + 10
+                    while time.time() < deadline and not marker.exists():
+                        time.sleep(0.05)
+                    assert marker.exists(), "child did not start"
+                    child_pid = int(marker.read_text(encoding="utf-8").strip())
+                    os.kill(proc.pid, sig)
                     try:
-                        os.kill(child_pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-            err_text = logf.read_text(encoding="utf-8", errors="replace")
-            assert rc_int == 204, (rc_int, err_text)
-            assert "vaultkit-error: 204" in err_text and "UNKNOWN" in err_text, err_text
-            assert "vaultkit-child-exit" not in err_text and "vaultkit-error: 201" not in err_text, err_text
-            ok("exec: real SIGINT while the child runs -> 204 outcome UNKNOWN, child was started (not 201)")
+                        rc_sig = proc.wait(timeout=10)
+                    finally:
+                        try:
+                            os.kill(child_pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                err_text = logf.read_text(encoding="utf-8", errors="replace")
+                assert rc_sig == 204, (sig, rc_sig, err_text)
+                assert "vaultkit-error: 204" in err_text and "UNKNOWN" in err_text, (sig, err_text)
+                assert str(child_pid) in err_text and want_name in err_text, (sig, child_pid, err_text)
+                assert "vaultkit-child-exit" not in err_text and "vaultkit-error: 201" not in err_text, err_text
+
+        _signal_probe(signal.SIGINT, "SIGINT")
+        ok("exec: real SIGINT while the child runs -> 204 outcome UNKNOWN with child pid (not 201)")
+        _signal_probe(signal.SIGTERM, "SIGTERM")
+        ok("exec: real SIGTERM while the child runs -> 204 outcome UNKNOWN with child pid (not killed silently)")
+        _signal_probe(signal.SIGHUP, "SIGHUP")
+        ok("exec: real SIGHUP while the child runs -> 204 outcome UNKNOWN with child pid (not killed silently)")
 
     print("== Tk dialog: eye icon, clipboard (paste yes; copy/cut off in masked fields) ==")
     try:

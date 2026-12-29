@@ -49,9 +49,13 @@ command result; an exec child's exit code is passed through unchanged):
   203 VaultKit error before the command ran or before anything was written
   exec only: once the command starts, vaultkit exits with the command's own exit code
              (128+N if the command was killed by signal N); 0 means the command succeeded.
-  204 exec only: the command was started and then interrupted (e.g. Ctrl+C); its result is
+  204 exec only: the command was started and then interrupted (SIGINT/Ctrl+C, SIGTERM,
+             SIGHUP; on Windows SIGBREAK / Ctrl+Break where available); its result is
              UNKNOWN and it may still be running -- verify before retrying. Nothing is
-             claimed as "cancelled"; no vaultkit-child-exit line is printed.
+             claimed as "cancelled"; no vaultkit-child-exit line is printed. Uncatchable
+             kills (SIGKILL, forced TerminateProcess, power loss, a console close that the
+             OS does not deliver as a catchable signal) leave no chance to report 204:
+             treat a missing / generic exit as unknown too and verify before retrying.
   exec command display: the full program argv[0] and every argument (double-quoted with
   explicit boundaries) are shown before the secret is requested, in every exec mode; if
   the preview is truncated the Tk dialog offers 'Show full command', and a backend that
@@ -71,12 +75,13 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import unicodedata
 from pathlib import Path
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 # VaultKit's own exit codes live in a reserved 200+ block; the exec child's code passes through.
 EXIT_BAD_PASSWORD = 200   # wrong master password after 3 attempts, or modified ciphertext
 EXIT_CANCELLED = 201      # dialog Cancel / Save not clicked / interrupted
@@ -114,6 +119,13 @@ class VaultKitError(Exception):
 
 class BadPassword(VaultKitError):
     """Wrong password, or the ciphertext was modified."""
+
+
+class _ExecInterrupted(Exception):
+    """Raised by a SIGTERM / SIGHUP handler installed around exec's child wait."""
+
+    def __init__(self, signame: str):
+        self.signame = signame
 
 
 class BadCiphertext(VaultKitError):
@@ -1434,26 +1446,60 @@ def cmd_exec(a) -> int:
             raise VaultKitError(f"--user-env {a.user_env} needs a username (use --ask-username, --from a record with username, or --username)")
         child_env[a.user_env] = username
     print(f"vaultkit: running command with secret in ${senv} (value not printed)", file=sys.stderr)
+
+    # Catch the interrupts a caller / timeout wrapper is likely to send while the child
+    # runs. SIGTERM and SIGHUP default to killing VaultKit silently (no 204, no message),
+    # which callers would mistake for "nothing ran"; turn them into the same outcome
+    # UNKNOWN path as Ctrl+C. Windows: SIGTERM and SIGBREAK (Ctrl+Break) where available.
+    installed_signals = []
+
+    def _make_handler(signame):
+        def _handler(signum, frame):
+            raise _ExecInterrupted(signame)
+        return _handler
+
+    candidates = ("SIGTERM", "SIGBREAK") if os.name == "nt" else ("SIGTERM", "SIGHUP")
+    for signame in candidates:
+        sig = getattr(signal, signame, None)
+        if sig is None:
+            continue
+        try:
+            old = signal.signal(sig, _make_handler(signame))
+        except (ValueError, OSError):
+            continue        # e.g. not the main thread / unsupported signal on this OS
+        installed_signals.append((sig, old))
+
     proc = None
     try:
         try:
             proc = subprocess.Popen(cmd, env=child_env)
+            raw_rc = proc.wait()
         except FileNotFoundError as exc:
             raise VaultKitError(f"command not found: {cmd[0]}") from exc
         except OSError as exc:
-            raise VaultKitError(f"could not start command: {exc}") from exc
-        raw_rc = proc.wait()
-    except KeyboardInterrupt:
-        if proc is None:
-            # No child was started: this is a pre-execution cancel (201).
-            _diag(EXIT_CANCELLED, "Cancelled before the command was started. Nothing was run.")
-            return EXIT_CANCELLED
-        # The child was already started. Do NOT report 201 "nothing ran": its effect is
-        # unknown and it may still be running, so the caller must verify before retrying.
-        _diag(EXIT_OUTCOME_UNKNOWN,
-              "the command was started and then interrupted; its result is UNKNOWN"
-              " (it may still be running) — verify its effect before retrying")
-        return EXIT_OUTCOME_UNKNOWN
+            if proc is None:
+                raise VaultKitError(f"could not start command: {exc}") from exc
+            raise
+        except (KeyboardInterrupt, _ExecInterrupted) as exc:
+            sig_name = getattr(exc, "signame", "SIGINT")
+            if proc is None:
+                # Interrupted while starting: we cannot prove the child never started.
+                _diag(EXIT_OUTCOME_UNKNOWN,
+                      f"the command was interrupted while being started ({sig_name}); its result is UNKNOWN"
+                      " — verify whether it ran before retrying")
+                return EXIT_OUTCOME_UNKNOWN
+            # The child was already started. Do NOT report 201 "nothing ran": its effect is
+            # unknown and it may still be running, so the caller must verify before retrying.
+            _diag(EXIT_OUTCOME_UNKNOWN,
+                  f"the command was started (pid {proc.pid}, interrupted by {sig_name}) and then interrupted; "
+                  "its result is UNKNOWN (it may still be running) — verify its effect before retrying")
+            return EXIT_OUTCOME_UNKNOWN
+    finally:
+        for sig, old in installed_signals:
+            try:
+                signal.signal(sig, old)
+            except (ValueError, OSError):
+                pass
     # The command ran: its own exit code is the result. A machine-readable line is always
     # printed so callers can tell "the command returned N" from a VaultKit failure.
     rc = raw_rc if raw_rc >= 0 else 128 - raw_rc
@@ -1571,7 +1617,7 @@ def main(argv: list[str] | None = None) -> int:
         _diag(EXIT_ERROR, "file is not valid UTF-8 text")
         return EXIT_ERROR
     except KeyboardInterrupt:
-        _diag(EXIT_CANCELLED, "Cancelled.")
+        _diag(EXIT_CANCELLED, "Cancelled before any command was started; nothing was run.")
         return EXIT_CANCELLED
 
 
