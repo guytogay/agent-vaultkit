@@ -83,7 +83,7 @@ import sys
 import unicodedata
 from pathlib import Path
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 # UI-only language selection; diagnostics, ciphertext and machine output retain
 # their existing protocol. No translations are applied to caller-provided text.

@@ -160,7 +160,7 @@ The Tk approval dialog requires at least an effective 640×480 display. Both col
 
 Before approval or expanding a command, Tk rechecks the current effective display dimensions and layout. An unsupported or newly clipped layout returns 203 without reading the typed value, saving, or launching a command; it does not fall back to another dialog backend. The effective minimum is 640×480; this is a safety threshold, not a guarantee every font-scaled layout fits at that size. A larger desktop may be required.
 
-### Human-only private view (candidate, not `unseal` stdout)
+### Human-only private view (v1.6.0, not `unseal` stdout)
 
 ```sh
 python3 vaultkit.py reveal /absolute/path/to/credential.vk --language zh-CN

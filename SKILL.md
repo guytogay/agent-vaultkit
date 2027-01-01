@@ -127,7 +127,7 @@ Clone this repository (or download its files), install the dependency (`python3 
 
 The human-facing dialogs use Chinese for a Chinese locale, otherwise English. Pass `--language zh-CN` or `--language en` on seal/unseal/capture/exec (before the child command's `--`) to choose explicitly. The UI distinguishes the service credential value from the encryption master password; requester and purpose are self-reported. The machine-readable stdout/stderr protocol, exit codes, cryptography and command argument safety rules above are unchanged. Do not translate or alter the actual values and arguments.
 
-### Human explicitly wants to view an existing credential (candidate only)
+### Human explicitly wants to view an existing credential (v1.6.0)
 
 Prefer `vaultkit.py reveal <local-ciphertext-file> --language zh-CN` (`view` alias) over `unseal` for a human's private viewing request. The human alone enters the master password, decides whether to reveal or click the explicit Copy password button, and chooses when to close; no forced view timeout. Never inspect the revealed field, clipboard, screenshot, accessibility output or plaintext; do not request them in chat. Warn that an intentional copy may remain in OS clipboard/history. No GUI/SSH, unsupported backend or unsafe layout refuses. The candidate must not be used before formal deployment is independently verified. Machine `unseal`/`exec` behavior remains unchanged.
 Private reveal and its Tk-only unlock must fail closed on unexpected callback errors without exposing exception text or traceback; generic 203 means local view failed, and an intentional Copy may already remain in the OS clipboard/history. Do not infer successful view or no-copy from a failed callback.
