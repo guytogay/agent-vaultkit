@@ -512,8 +512,15 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
         raise _TkUnavailable(f"cannot open a Tk window: {exc}") from exc
     bg, fg, border, focus = "#ffffff", "#1d1d1f", "#c7c7cc", "#0a84ff"
     try:
-        root.title(title)
+        # Validate both collapsed and expanded layouts before presenting any
+        # approval control. Unsupported geometry must never become an approval.
+        root.withdraw()
+        screen_h = root.winfo_screenheight()
+        screen_w = root.winfo_screenwidth()
+        if screen_w < 640 or screen_h < 480:
+            raise VaultKitError("display too small for safe approval (minimum 640x480); use a larger desktop")
         _icon = _set_window_icon(root, tk)
+        root.title(title)
         root.configure(bg=bg)
         root.resizable(False, False)
         try:
@@ -526,7 +533,7 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
             f.configure(size=size)
             return f
 
-        state = {"value": None, "closed": False, "timed_out": False}
+        state = {"value": None, "closed": False, "timed_out": False, "layout_error": False}
         timer = {"id": None}
 
         def _ok(event=None):
@@ -559,8 +566,7 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
             state["closed"] = True
             root.destroy()
 
-        screen_h = root.winfo_screenheight()
-        w = min(500, max(360, root.winfo_screenwidth() - 40))
+        w = min(500, screen_w - 40)
         max_h = max(200, screen_h - 80)
         body = tk.Frame(root, bg=bg, padx=20, pady=16)
         body.pack(fill="both", expand=True)
@@ -691,8 +697,13 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
         if timeout:
             timer["id"] = root.after(int(timeout) * 1000, _on_timeout)
 
+        def _layout_fits():
+            return root.winfo_reqwidth() <= w and max(root.winfo_reqheight(), 140) <= max_h
+        no_layout = "dialog contents cannot fit safely on this display; no approval shown"
         root.update_idletasks()
-        x = max(0, (root.winfo_screenwidth() - w) // 2)
+        if not _layout_fits():
+            raise VaultKitError(no_layout)
+        x = max(0, (screen_w - w) // 2)
         y = max(0, (screen_h - max(root.winfo_reqheight(), 140)) // 3)
         root.geometry(f"{w}x{min(max(root.winfo_reqheight(), 140), max_h)}+{x}+{y}")
 
@@ -708,17 +719,32 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
                     exp_btn.config(text=_ui("▾ Hide full command","▾ 收起完整命令"))
                 exp_state["open"] = not exp_state["open"]
                 root.update_idletasks()
-                hh = min(max(root.winfo_reqheight(), 140), max_h)
+                if not _layout_fits():
+                    state["layout_error"] = True
+                    _cancel()
+                    return
+                hh = max(root.winfo_reqheight(), 140)
                 yy = max(0, min(y, screen_h - hh - 40))
                 root.geometry(f"{w}x{hh}+{x}+{yy}")
 
             exp_btn.config(command=_toggle_full)
+            # Probe the expanded layout while still withdrawn; an OK button
+            # must not be made available if the full command cannot fit.
+            exp_holder.pack(fill="both", expand=False, pady=(6, 0), before=bar)
+            root.update_idletasks()
+            if not _layout_fits():
+                raise VaultKitError(no_layout)
+            exp_holder.pack_forget()
+            root.update_idletasks()
+        root.deiconify()
         root.lift()
         root.focus_force()
         if ent is not None:
             ent.focus_set()
         root.grab_set()
         root.wait_window(root)
+        if state["layout_error"]:
+            raise VaultKitError("dialog contents cannot fit safely on this display; no approval granted")
         if state["timed_out"]:
             raise DialogTimeout(timeout)
         return state["value"]

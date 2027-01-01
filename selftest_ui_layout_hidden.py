@@ -18,12 +18,13 @@ original=tk.Tk;results=[]
 def widgets(w):
     for c in w.winfo_children():
         yield c;yield from widgets(c)
-for sw,sh in [(1440,900),(1280,720),(1024,600),(800,600)]:
+for sw,sh in [(1440,900),(1280,720),(1024,600),(800,600),(640,480)]:
     for index,(title,prompt,kwargs) in enumerate(prompts):
         class Hidden(original):
             def __init__(self,*a,**kw):
                 super().__init__(*a,**kw); self.withdraw();self.geom=[]
             def attributes(self,*a,**kw):return None # no topmost
+            def deiconify(self,*a,**kw):return None # never present actual approval
             def lift(self,*a,**kw):return None
             def focus_force(self,*a,**kw):return None
             def grab_set(self,*a,**kw):return None
@@ -63,3 +64,35 @@ for r in results:
     assert r['han']>0 and all(w>0 for _,w in r['buttons']),r
     print(r)
 print('WITHDRAWN LAYOUT CHECKS',len(results),'PASS')
+
+# Tiny display rejects before any ability to approve, and never falls back
+# to an AppleScript prompt. Test actual Tk root geometry with withheld mapping.
+for tiny_size in ((480,360),(360,320),(639,480),(640,479)):
+    class Tiny(original):
+        def __init__(self,*a,**kw):
+            super().__init__(*a,**kw);self.withdraw()
+        def winfo_screenwidth(self):return tiny_size[0]
+        def winfo_screenheight(self):return tiny_size[1]
+        def deiconify(self,*a,**kw):raise AssertionError('invalid geometry presented approval')
+        def wait_window(self,*a,**kw):raise AssertionError('invalid geometry waited for user')
+    with patch.object(tk,'Tk',Tiny),patch.object(v,'_osascript_ask',side_effect=AssertionError('unexpected fallback')),patch.object(v,'_dialog_backend',return_value=''):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            rc=v.main(['exec','--language','zh-CN','--label','synthetic','--','/synthetic/program','x'*1000])
+        assert rc==203 and 'vaultkit-error: 203' in err.getvalue() and '640x480' in err.getvalue(),(tiny_size,rc,err.getvalue())
+print('TINY DISPLAY REFUSALS 4 PASS')
+
+# At an otherwise supported size, an unexpectedly oversized effective layout
+# (e.g. font scaling) is equally unsafe and must never expose an approval.
+class Oversized(original):
+    def __init__(self,*a,**kw):
+        super().__init__(*a,**kw);self.withdraw()
+    def winfo_screenwidth(self):return 640
+    def winfo_screenheight(self):return 480
+    def winfo_reqheight(self):return 401
+    def deiconify(self,*a,**kw):raise AssertionError('oversized approval presented')
+    def wait_window(self,*a,**kw):raise AssertionError('oversized approval waited')
+with patch.object(tk,'Tk',Oversized),patch.object(v,'_osascript_ask',side_effect=AssertionError('unexpected fallback')),patch.object(v,'_dialog_backend',return_value=''):
+    with contextlib.redirect_stderr(io.StringIO()) as err:
+        rc=v.main(['exec','--language','zh-CN','--label','synthetic','--','/synthetic/program','x'*1000])
+    assert rc==203 and 'cannot fit safely' in err.getvalue()
+print('OVERSIZED EFFECTIVE GEOMETRY REFUSAL 1 PASS')
