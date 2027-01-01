@@ -1,5 +1,5 @@
 """Synthetic language contract; no actual GUI, clipboard or credentials."""
-import os, tempfile, pathlib, contextlib, io
+import os, tempfile, pathlib, contextlib, io, sys, subprocess
 from unittest.mock import patch
 import vaultkit as v
 n=0
@@ -32,17 +32,35 @@ try:
     with patch.object(v,'_osa_run',side_effect=osa):
         ck(v._osascript_ask('标题','fixture',hidden=True,timeout=5) is None)
         ck('"取消", "显示", "确定"' in seen[-1][0] and 'if b is "取消"' in seen[-1][0] and 'with hidden answer' in seen[-1][0])
+        ck(seen[-1][0].count('cancel button "取消"')==2 and 'on error number -128' in seen[-1][0])
+        ck(v._osascript_ask('标题','fixture',hidden=False,timeout=5) is None)
+        ck('cancel button "取消"' in seen[-1][0] and 'on error number -128' in seen[-1][0])
         ck(v._osascript_confirm('标题','fixture') is False and seen[-1][1][-1]=='保存')
+        ck('cancel button "取消"' in seen[-1][0] and 'on error number -128' in seen[-1][0])
+    # Compile generated trusted script without executing it or showing a dialog.
+    if sys.platform=='darwin' and pathlib.Path('/usr/bin/osacompile').is_file():
+        with tempfile.TemporaryDirectory() as td:
+            for i,(script,_) in enumerate(seen):
+                target=pathlib.Path(td)/f'ui-{i}.scpt'
+                cp=subprocess.run(['/usr/bin/osacompile','-o',str(target),'-e',script],capture_output=True,text=True)
+                ck(cp.returncode==0 and target.is_file())
     with patch.object(v,'_osa_run',return_value='保存'):ck(v._osascript_confirm('标题','fixture'))
     with patch.object(v,'_osa_run',return_value=v.SENTINEL_TIMEOUT):
         try:v._osascript_ask('标题','fixture',hidden=True,timeout=5)
         except v.DialogTimeout:ck(True)
         else:ck(False)
     # Unsupported full preview remains fail-closed before dialog.
-    with patch.object(v,'_dialog_backend',return_value='osascript'),patch.object(v,'_osa_run') as backend:
+    with patch.object(v.sys,'platform','darwin'),patch.object(v,'_dialog_backend',return_value='osascript'),patch.object(v,'_osa_run') as backend,patch.object(v,'_tk_dialog',side_effect=AssertionError('real GUI forbidden')) as tk:
         try:v.dialog_ask('标题','fixture',hidden=True,expand_text=full)
-        except v.VaultKitError:ck(not backend.called)
+        except v.VaultKitError:ck(not backend.called and not tk.called)
         else:ck(False)
+    # Non-Mac environments take Tk, which must be mocked even when backend
+    # env says osascript. No platform may accidentally invoke a real popup.
+    for platform in ('win32','linux','darwin'):
+        with patch.object(v.sys,'platform',platform),patch.object(v,'_dialog_backend',return_value=''),patch.object(v,'_osa_run') as backend,patch.object(v,'_tk_dialog',side_effect=v._TkUnavailable('synthetic')) as tk:
+            try:v.dialog_ask('标题','fixture',hidden=True,expand_text=full)
+            except v.VaultKitError:ck(not backend.called and tk.call_count==1)
+            else:ck(False)
 finally:v._UI_LANGUAGE.reset(t)
 with tempfile.TemporaryDirectory() as td:
     out=pathlib.Path(td)/'synthetic.vk'; prompts=[];queue=iter(['fixture-user','synthetic-value','fixture-master','fixture-master'])

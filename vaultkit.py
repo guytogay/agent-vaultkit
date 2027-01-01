@@ -365,7 +365,7 @@ def _osascript_ask(title: str, prompt: str, hidden: bool = False, timeout: int =
             "  set p to item 2 of argv\n"
             "  try\n"
             '    set r to display dialog p with title t default answer ""' + giving +
-            ' buttons {"Cancel", "OK"} default button "OK" with icon caution\n'
+            ' buttons {"Cancel", "OK"} default button "OK" cancel button "Cancel" with icon caution\n'
             "  on error number -128\n"
             f'    return "{SENTINEL_CANCEL}"\n'
             "  end try\n"
@@ -391,10 +391,10 @@ def _osascript_ask(title: str, prompt: str, hidden: bool = False, timeout: int =
             "    try\n"
             "      if isHidden then\n"
             '        set r to display dialog p with title t default answer txt with hidden answer' + giving +
-            ' buttons {"Cancel", "Show", "OK"} default button "OK" with icon caution\n'
+            ' buttons {"Cancel", "Show", "OK"} default button "OK" cancel button "Cancel" with icon caution\n'
             "      else\n"
             '        set r to display dialog p with title t default answer txt' + giving +
-            ' buttons {"Cancel", "Hide", "OK"} default button "OK" with icon caution\n'
+            ' buttons {"Cancel", "Hide", "OK"} default button "OK" cancel button "Cancel" with icon caution\n'
             "      end if\n"
             "    on error number -128\n"
             f'      return "{SENTINEL_CANCEL}"\n'
@@ -429,7 +429,7 @@ def _osascript_confirm(title: str, prompt: str, ok_label: str = "Save", timeout:
         "  set p to item 2 of argv\n"
         "  set b to item 3 of argv\n"
         "  try\n"
-        '    set r to display dialog p with title t buttons {"Cancel", b} default button b with icon caution'
+        '    set r to display dialog p with title t buttons {"Cancel", b} default button b cancel button "Cancel" with icon caution'
         + _giving_up(timeout) + "\n"
         "  on error number -128\n"
         f'    return "{SENTINEL_CANCEL}"\n'
