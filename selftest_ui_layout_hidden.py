@@ -96,3 +96,53 @@ with patch.object(tk,'Tk',Oversized),patch.object(v,'_osascript_ask',side_effect
         rc=v.main(['exec','--language','zh-CN','--label','synthetic','--','/synthetic/program','x'*1000])
     assert rc==203 and 'cannot fit safely' in err.getvalue()
 print('OVERSIZED EFFECTIVE GEOMETRY REFUSAL 1 PASS')
+
+# Effective display shrinks while approval is pending. Real Tk widgets stay
+# withdrawn; no synthetic credential may be read and no child may start.
+for action in ('expand','ok','save','normal'):
+    class RuntimeChange(original):
+        def __init__(self,*a,**kw):
+            super().__init__(*a,**kw);self.withdraw();self.smaller=False
+        def attributes(self,*a,**kw):return None
+        def deiconify(self,*a,**kw):return None
+        def lift(self,*a,**kw):return None
+        def focus_force(self,*a,**kw):return None
+        def grab_set(self,*a,**kw):return None
+        def winfo_screenwidth(self):return 480 if self.smaller else 640
+        def winfo_screenheight(self):return 360 if self.smaller else 480
+        def wait_window(self,*a,**kw):
+            assert self.state()=='withdrawn'
+            self.smaller=action!='normal'
+            buttons=[x for x in widgets(self) if isinstance(x,tk.Button)]
+            if action=='expand':
+                next(b for b in buttons if '查看完整命令' in b.cget('text')).invoke()
+            elif action=='save':
+                next(b for b in buttons if b.cget('text')=='保存').invoke()
+            else:
+                if action=='normal':
+                    ent=next(x for x in widgets(self) if isinstance(x,tk.Entry))
+                    assert ent.cget('show')=='•' and not int(ent.cget('exportselection'))
+                    ent.insert(0,'synthetic')
+                    next(b for b in buttons if '查看完整命令' in b.cget('text')).invoke()
+                    exact=next(t for t in widgets(self) if isinstance(t,tk.Text) and t.get('1.0','end-1c')=='fixture full command')
+                    assert exact.cget('state')=='disabled' and exact.cget('yscrollcommand')
+                next(b for b in buttons if b.cget('text')=='确定').invoke()
+    with patch.object(tk,'Tk',RuntimeChange),patch.object(v,'_osascript_ask',side_effect=AssertionError('unexpected fallback')),patch.object(v,'_osascript_confirm',side_effect=AssertionError('unexpected fallback')),patch.object(v,'_dialog_backend',return_value=''):
+        if action=='normal':
+            token=v._UI_LANGUAGE.set('zh-CN')
+            try:
+                assert v.dialog_ask('synthetic','long prompt',hidden=True,expand_text='fixture full command')=='synthetic'
+            finally:v._UI_LANGUAGE.reset(token)
+        else:
+            with patch.object(tk.Entry,'get',side_effect=AssertionError('refused layout must not read typed value')),contextlib.redirect_stderr(io.StringIO()) as err:
+                if action=='save':
+                    with tempfile.TemporaryDirectory() as td:
+                        target=Path(td)/'fixture.vk'
+                        with patch.object(v,'dialog_ask',side_effect=['fixture-user','synthetic-value','fixture-master','fixture-master']):
+                            rc=v.main(['capture','--language','zh-CN','--id','CRED-FIXTURE-UI','--ask-username','-o',str(target)])
+                        assert not target.exists()
+                else:
+                    with patch.object(v.subprocess,'Popen',side_effect=AssertionError('no command may start')):
+                        rc=v.main(['exec','--language','zh-CN','--label','synthetic','--','/synthetic/program','x'*1000])
+                assert rc==203 and 'no approval granted' in err.getvalue(),(action,rc,err.getvalue())
+print('RUNTIME DISPLAY GUARD 4 PASS (expand/OK/Save refusal and normal approval)')

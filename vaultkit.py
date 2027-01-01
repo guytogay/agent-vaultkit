@@ -83,7 +83,7 @@ import sys
 import unicodedata
 from pathlib import Path
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 
 # UI-only language selection; diagnostics, ciphertext and machine output retain
 # their existing protocol. No translations are applied to caller-provided text.
@@ -535,9 +535,22 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
 
         state = {"value": None, "closed": False, "timed_out": False, "layout_error": False}
         timer = {"id": None}
+        placed = {"geometry": None, "expanded_req": None}
 
         def _ok(event=None):
             if state["closed"]:
+                return
+            # Recheck after a screen/DPI change, before reading any typed
+            # credential (also used by Return and Save confirmation).
+            try:
+                root.update_idletasks()
+                safe = not state["closed"] and _layout_fits(approval=True)
+            except Exception:
+                safe = False
+            if not safe:
+                if not state["closed"]:
+                    state["layout_error"] = True
+                    _cancel()
                 return
             state["value"] = ent.get() if ent is not None else True
             state["closed"] = True
@@ -697,15 +710,45 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
         if timeout:
             timer["id"] = root.after(int(timeout) * 1000, _on_timeout)
 
-        def _layout_fits():
-            return root.winfo_reqwidth() <= w and max(root.winfo_reqheight(), 140) <= max_h
+        def _layout_fits(*, approval=False):
+            # Tk reports the current effective desktop dimensions. Never
+            # authorize using only the snapshot taken before the dialog mapped.
+            try:
+                cw, ch = root.winfo_screenwidth(), root.winfo_screenheight()
+                if cw < 640 or ch < 480:
+                    return False
+                req_w, req_h = root.winfo_reqwidth(), max(root.winfo_reqheight(), 140)
+                if req_w > min(w, cw - 40) or req_h > ch - 80:
+                    return False
+                if approval:
+                    # The full command must still be available when collapsed.
+                    if placed["expanded_req"] is not None:
+                        ew, eh = placed["expanded_req"]
+                        if ew > min(w, cw - 40) or eh > ch - 80:
+                            return False
+                    actual = placed["geometry"]
+                    if root.winfo_ismapped():
+                        actual = (root.winfo_width(), root.winfo_height(),
+                                  root.winfo_x(), root.winfo_y())
+                    if actual is None:
+                        return False
+                    aw, ah, ax, ay = actual
+                    if (req_w > aw or req_h > ah or aw > cw - 40 or ah > ch - 80
+                            or ax < 0 or ay < 0 or ax + aw > cw or ay + ah > ch):
+                        return False
+                return True
+            except Exception:
+                return False
+        def _place(hh, xx, yy):
+            root.geometry(f"{w}x{hh}+{xx}+{yy}")
+            placed["geometry"] = (w, hh, xx, yy)
         no_layout = "dialog contents cannot fit safely on this display; no approval shown"
         root.update_idletasks()
         if not _layout_fits():
             raise VaultKitError(no_layout)
         x = max(0, (screen_w - w) // 2)
         y = max(0, (screen_h - max(root.winfo_reqheight(), 140)) // 3)
-        root.geometry(f"{w}x{min(max(root.winfo_reqheight(), 140), max_h)}+{x}+{y}")
+        _place(max(root.winfo_reqheight(), 140), x, y)
 
         if exp_btn is not None:
             exp_state = {"open": False}
@@ -724,8 +767,12 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
                     _cancel()
                     return
                 hh = max(root.winfo_reqheight(), 140)
-                yy = max(0, min(y, screen_h - hh - 40))
-                root.geometry(f"{w}x{hh}+{x}+{yy}")
+                if exp_state["open"]:
+                    placed["expanded_req"] = (root.winfo_reqwidth(), hh)
+                cw, ch = root.winfo_screenwidth(), root.winfo_screenheight()
+                xx = max(0, (cw - w) // 2)
+                yy = max(0, min(y, ch - hh - 40))
+                _place(hh, xx, yy)
 
             exp_btn.config(command=_toggle_full)
             # Probe the expanded layout while still withdrawn; an OK button
@@ -734,8 +781,11 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
             root.update_idletasks()
             if not _layout_fits():
                 raise VaultKitError(no_layout)
+            placed["expanded_req"] = (root.winfo_reqwidth(), max(root.winfo_reqheight(), 140))
             exp_holder.pack_forget()
             root.update_idletasks()
+        if not _layout_fits(approval=True):
+            raise VaultKitError(no_layout)
         root.deiconify()
         root.lift()
         root.focus_force()
