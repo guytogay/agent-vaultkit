@@ -112,7 +112,7 @@ def _requester_label(requester):
     return _ui(f"Requested by: {requester} (self-reported, not verified)", f"申请方：{requester}（自行申报，身份未经验证）") if requester else ""
 
 def _button(label):
-    return _ui(label, {"OK":"确定", "Cancel":"取消", "Save":"保存", "Show":"显示", "Hide":"隐藏"}.get(label,label))
+    return _ui(label, {"OK":"确定", "Cancel":"取消", "Save":"保存", "Show":"显示", "Hide":"隐藏", "Close":"关闭"}.get(label,label))
 
 def _osa_buttons(script):
     # Only trusted literal script tokens; never replace caller prompt or argv.
@@ -490,7 +490,7 @@ def _set_window_icon(root, tk):
 
 def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "OK",
                timeout: int = 0, has_entry: bool = True, allow_copy: bool = True,
-               expand_text: str = ""):
+               expand_text: str = "", view_value: str | None = None, view_remask_seconds: int = 120):
     """Tk dialog: text field with an inline eye icon (click to show/hide), Cancel / OK buttons.
 
     Returns the typed text (or True for a message box) on OK, None on cancel;
@@ -500,6 +500,9 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
     expand_text adds a 'Show full command' toggle with a read-only scrollable view of
     that text (collapsed by default; the window is clamped to the screen height).
     """
+    viewing = view_value is not None
+    if viewing and (not hidden or not has_entry or allow_copy or expand_text or timeout != 0 or type(view_remask_seconds) is not int or not (view_remask_seconds == 0 or 15 <= view_remask_seconds <= 300)):
+        raise VaultKitError('unsafe human-only view configuration')
     _ensure_tcl_env()
     try:
         import tkinter as tk
@@ -536,6 +539,19 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
         state = {"value": None, "closed": False, "timed_out": False, "layout_error": False}
         timer = {"id": None}
         placed = {"geometry": None, "expanded_req": None}
+        ent = None
+        view_hide = {"id": None}
+
+        def _clear_view():
+            nonlocal view_value
+            if viewing and ent is not None:
+                try:
+                    ent.config(show="•", state="normal")
+                    ent.delete(0, "end")
+                except Exception:
+                    pass
+            if viewing:view_value = None
+
 
         def _ok(event=None):
             if state["closed"]:
@@ -552,7 +568,8 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
                     state["layout_error"] = True
                     _cancel()
                 return
-            state["value"] = ent.get() if ent is not None else True
+            state["value"] = True if viewing else (ent.get() if ent is not None else True)
+            _clear_view()
             state["closed"] = True
             if timer["id"] is not None:
                 try:
@@ -565,6 +582,7 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
             if state["closed"]:
                 return
             state["closed"] = True
+            _clear_view()
             if timer["id"] is not None:
                 try:
                     root.after_cancel(timer["id"])
@@ -577,6 +595,7 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
                 return
             state["timed_out"] = True
             state["closed"] = True
+            _clear_view()
             root.destroy()
 
         w = min(500, screen_w - 40)
@@ -617,57 +636,104 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
                            fg=fg, insertbackground=fg, font=_font(15),
                            show="•" if hidden else "", exportselection=False)
             ent.pack(side="left", fill="x", expand=True, ipady=8, padx=(10, 0))
+            if viewing:
+                ent.insert(0, view_value)
+                ent.config(state="readonly", readonlybackground="#ffffff")
+                scroll = tk.Scrollbar(body, orient="horizontal", command=ent.xview)
+                ent.configure(xscrollcommand=scroll.set)
+                scroll.pack(fill="x")
+
 
             # Clipboard support: standard shortcuts (Cmd/Ctrl+C/V/X/A) plus a
             # right-click menu. Tk's Entry class bindings implement
             # <<Cut>>/<<Copy>>/<<Paste>> on every platform. With allow_copy=False
             # (masked password fields) Cut / Copy are removed from the menu and
             # their shortcuts are swallowed, so the value stays out of the clipboard.
-            menu = tk.Menu(ent, tearoff=0)
-            if allow_copy:
-                menu.add_command(label=_ui("Cut","剪切"), command=lambda: ent.event_generate("<<Cut>>"))
-                menu.add_command(label=_ui("Copy","复制"), command=lambda: ent.event_generate("<<Copy>>"))
-            menu.add_command(label=_ui("Paste","粘贴"), command=lambda: ent.event_generate("<<Paste>>"))
-            menu.add_separator()
-            menu.add_command(label=_ui("Select All","全选"), command=lambda: (ent.selection_range(0, "end"), ent.icursor("end")))
-            if not allow_copy:
-                def _no_copy(event=None):
-                    return "break"
-                for _seq in ("<<Copy>>", "<<Cut>>", "<Control-c>", "<Control-C>", "<Control-x>", "<Control-X>",
-                             "<Command-c>", "<Command-C>", "<Command-x>", "<Command-X>"):
-                    ent.bind(_seq, _no_copy)
+            if viewing:
+                # No copy, cut, paste, primary-selection export, context
+                # menu or selection drag for a prefilled human-only value.
+                def _no_transfer(event=None):return "break"
+                for _seq in ("<<Copy>>", "<<Cut>>", "<<Paste>>", "<<PasteSelection>>",
+                             "<Control-c>", "<Control-C>", "<Command-c>", "<Command-C>",
+                             "<Control-x>", "<Control-X>", "<Command-x>", "<Command-X>",
+                             "<Control-v>", "<Control-V>", "<Command-v>", "<Command-V>",
+                             "<Control-Insert>", "<Shift-Insert>", "<Shift-Delete>",
+                             "<Control-a>", "<Control-A>", "<Command-a>", "<Command-A>",
+                             "<Button-2>", "<Button-3>", "<Control-Button-1>",
+                             "<B1-Motion>", "<Double-Button-1>", "<Triple-Button-1>"):
+                    ent.bind(_seq, _no_transfer)
+            else:
+                menu = tk.Menu(ent, tearoff=0)
+                if allow_copy:
+                    menu.add_command(label=_ui("Cut","剪切"), command=lambda: ent.event_generate("<<Cut>>"))
+                    menu.add_command(label=_ui("Copy","复制"), command=lambda: ent.event_generate("<<Copy>>"))
+                menu.add_command(label=_ui("Paste","粘贴"), command=lambda: ent.event_generate("<<Paste>>"))
+                menu.add_separator()
+                menu.add_command(label=_ui("Select All","全选"), command=lambda: (ent.selection_range(0, "end"), ent.icursor("end")))
+                if not allow_copy:
+                    def _no_copy(event=None):
+                        return "break"
+                    for _seq in ("<<Copy>>", "<<Cut>>", "<Control-c>", "<Control-C>", "<Control-x>", "<Control-X>",
+                                 "<Command-c>", "<Command-C>", "<Command-x>", "<Command-X>"):
+                        ent.bind(_seq, _no_copy)
 
-            def _popup(event):
-                ent.focus_set()
-                try:
-                    menu.tk_popup(event.x_root, event.y_root)
-                finally:
+                def _popup(event):
+                    ent.focus_set()
                     try:
-                        menu.grab_release()
-                    except Exception:
-                        pass
-                return "break"
+                        menu.tk_popup(event.x_root, event.y_root)
+                    finally:
+                        try:
+                            menu.grab_release()
+                        except Exception:
+                            pass
+                    return "break"
 
-            for _seq in ("<Button-2>", "<Button-3>", "<Control-Button-1>"):
-                ent.bind(_seq, _popup)
+                for _seq in ("<Button-2>", "<Button-3>", "<Control-Button-1>"):
+                    ent.bind(_seq, _popup)
 
-            def _select_all(event=None):
-                ent.selection_range(0, "end")
-                ent.icursor("end")
-                return "break"
+                def _select_all(event=None):
+                    ent.selection_range(0, "end")
+                    ent.icursor("end")
+                    return "break"
 
-            ent.bind("<Control-a>", _select_all)
-            ent.bind("<Command-a>", _select_all)
+                ent.bind("<Control-a>", _select_all)
+                ent.bind("<Command-a>", _select_all)
 
             if hidden:
                 eye = tk.Canvas(box, width=24, height=24, bg="#ffffff", highlightthickness=0,
                                 cursor="hand2")
                 eye.pack(side="right", padx=(2, 9), pady=6, anchor="center")
 
+                def _hide_view(event=None):
+                    if not viewing or state["closed"]:
+                        return
+                    if view_hide["id"] is not None:
+                        try:root.after_cancel(view_hide["id"])
+                        except Exception:pass
+                    view_hide["id"] = None
+                    ent.config(show="•")
+                    _draw_eye(eye, masked=True)
+
                 def _toggle(event=None):
                     now_masked = bool(ent.cget("show"))
-                    ent.config(show="" if now_masked else "•")
-                    _draw_eye(eye, masked=not now_masked)
+                    if viewing:
+                        if not now_masked:
+                            _hide_view();return
+                        try:
+                            root.update_idletasks()
+                            safe = _layout_fits(approval=True)
+                        except Exception:
+                            safe = False
+                        if not safe:
+                            state["layout_error"] = True
+                            _cancel();return
+                        ent.config(show="")
+                        _draw_eye(eye, masked=False)
+                        if view_remask_seconds:
+                            view_hide["id"] = root.after(view_remask_seconds * 1000, _hide_view)
+                    else:
+                        ent.config(show="" if now_masked else "•")
+                        _draw_eye(eye, masked=not now_masked)
                     ent.focus_set()
 
                 eye.bind("<Button-1>", _toggle)
@@ -678,6 +744,7 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
 
             def _focus_out(event=None):
                 box.config(highlightbackground=border)
+                if viewing:_hide_view()
 
             ent.bind("<FocusIn>", _focus_in)
             ent.bind("<FocusOut>", _focus_out)
@@ -703,9 +770,35 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
         tk.Button(bar, text=_button(ok_label), width=9, font=_font(13), command=_ok).pack(side="right")
         tk.Button(bar, text=_button("Cancel"), width=9, font=_font(13), command=_cancel).pack(
             side="right", padx=(0, 10))
+        if viewing:
+            copy_status = tk.Label(body, text=_ui("Copy is optional. Clipboard/history may retain the value.","复制为主动操作。系统剪贴板及历史可能保留该值。"), bg=bg, fg=fg, anchor="w", justify="left",
+                                   wraplength=w-50,font=_font(11))
+            copy_status.pack(fill="x", pady=(4,0), before=bar)
+            def _copy_view():
+                if state["closed"] or view_value is None:return
+                try:
+                    root.update_idletasks()
+                    safe = _layout_fits(approval=True)
+                except Exception:
+                    safe = False
+                if not safe:
+                    state["layout_error"] = True
+                    _cancel();return
+                try:
+                    # Only the explicit local button may transfer the value.
+                    # The OS/clipboard manager may retain it after closing.
+                    root.clipboard_clear()
+                    root.clipboard_append(view_value)
+                    copy_status.config(text=_ui("Copied. Clipboard and history may retain the value.","已复制。系统剪贴板及历史记录可能保留该值。"))
+                except Exception:
+                    copy_status.config(text=_ui("Clipboard operation failed; copy not confirmed.","剪贴板操作失败，未确认复制。"))
+            tk.Button(body, text=_ui("Copy password","复制密码"), width=16, font=_font(13), command=_copy_view).pack(anchor="w", before=bar)
 
         root.bind("<Return>", _ok)
         root.bind("<Escape>", _cancel)
+        if viewing:
+            root.bind("<Unmap>", _hide_view)
+            root.bind("<Configure>", _hide_view)
         root.protocol("WM_DELETE_WINDOW", _cancel)
         if timeout:
             timer["id"] = root.after(int(timeout) * 1000, _on_timeout)
@@ -799,6 +892,10 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
             raise DialogTimeout(timeout)
         return state["value"]
     finally:
+        try:
+            if viewing:_clear_view()
+        except Exception:
+            pass
         try:
             root.destroy()
         except Exception:
@@ -1035,7 +1132,7 @@ def ask_new_password(requester: str = "", timeout: int = 0, step: int = 0, total
 
 
 def ask_unlock_decrypt(env: dict, requester: str = "", timeout: int = 0, attempts: int = DIALOG_ATTEMPTS,
-                       purpose: str = "", target: str = "", expand_text: str = ""):
+                       purpose: str = "", target: str = "", expand_text: str = "", *, tk_only: bool = False):
     """Ask for the master password until it decrypts env. None on cancel; raises BadPassword after attempts.
 
     Shows why the unlock is requested: purpose (for exec, the --label), the command about to
@@ -1052,7 +1149,10 @@ def ask_unlock_decrypt(env: dict, requester: str = "", timeout: int = 0, attempt
             _ui(f"Will run: {target}",f"将执行：{target}") if target else ""]
     for i in range(attempts):
         prompt = _dlg_body(*head, notice, _ui(f"Enter the master password to unlock {env['cred_id']}.",f"请输入凭据 {env['cred_id']} 的解密主密码（不是服务登录密码）。"))
-        pw = dialog_ask(_ui("VaultKit · Unlock","VaultKit · 解锁凭据"), prompt, hidden=True, timeout=timeout, expand_text=expand_text)
+        if tk_only:
+            pw = _tk_dialog(_ui("VaultKit · Unlock","VaultKit · 解锁凭据"), prompt, hidden=True, timeout=timeout, allow_copy=False, expand_text=expand_text)
+        else:
+            pw = dialog_ask(_ui("VaultKit · Unlock","VaultKit · 解锁凭据"), prompt, hidden=True, timeout=timeout, expand_text=expand_text)
         if pw is None:
             return None
         try:
@@ -1197,6 +1297,60 @@ def cmd_unseal(a) -> int:
         out.write(data)
         out.flush()
     return 0
+
+
+def cmd_reveal(a) -> int:
+    """Human-only local graphical view; never export a decrypted record."""
+    timeout = _timeout(a)
+    remask = a.remask_seconds
+    if not 1 <= timeout <= 300 or not (remask == 0 or 15 <= remask <= 300):
+        raise VaultKitError("reveal requires unlock timeout 1..300 and re-mask 0 or 15..300 seconds")
+    if a.cipher == "-" or _dialog_backend() not in ("", "tk"):
+        raise VaultKitError("reveal requires a local ciphertext file and safe Tk graphical backend")
+    if any(os.environ.get(k) for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")):
+        raise VaultKitError("reveal requires a local desktop session, not SSH")
+    if sys.platform not in ("darwin", "win32") and not re.fullmatch(r"(?:unix)?:[0-9]+(?:\.[0-9]+)?", os.environ.get("DISPLAY", "")):
+        raise VaultKitError("reveal requires a local graphical desktop session")
+    try:
+        env = parse_envelope(_read_cipher_text(a.cipher))
+        data = ask_unlock_decrypt(env, requester=getattr(a, "requester", "") or "", timeout=timeout,
+                                  purpose=_ui("human-only local view; no stdout or command; clipboard only if you click Copy","仅本人在本地窗口查看；不输出、不执行命令，仅主动点击复制才进入剪贴板"), tk_only=True)
+        if data is None:
+            _diag(EXIT_CANCELLED, "Cancelled. Nothing was displayed or exported.")
+            return EXIT_CANCELLED
+        def unique(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:raise ValueError("ambiguous record")
+                result[key] = value
+            return result
+        record = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+        value = record.get("secret") if isinstance(record, dict) else None
+        # Entry is an exact one-line viewer, not a lossy renderer for hidden
+        # control/bidi/newline characters. Do not silently transform values.
+        if not isinstance(value, str) or not value or len(value)>4096 or any(unicodedata.category(ch) in {"Cc","Cf","Cs","Zl","Zp"} for ch in value):
+            raise VaultKitError("stored value cannot be safely shown in a single-line graphical field")
+        data = record = None
+        prompt = _dlg_body(_ui(f"Credential: {env['cred_id']}",f"凭据编号：{env['cred_id']}"),
+                           _ui("Click the eye when safe. Focus loss hides the value; the window stays open until you close it.","确认周围安全后点击眼睛查看。失焦自动遮盖，窗口由你决定何时关闭。"),
+                           _ui(f"Auto-mask after {remask} seconds; reveal again anytime." if remask else "Timed masking disabled.",f"{remask} 秒后自动遮盖，可随时再次查看。" if remask else "已关闭定时遮盖。"),
+                           _ui("Copy only if you choose: OS clipboard/history may retain it after closing. Scroll if needed.","仅主动点击复制才进入系统剪贴板；关闭后历史记录仍可能保留。长值可横向滚动。"))
+        result = _tk_dialog(_ui("VaultKit · Private view","VaultKit · 私密查看"), prompt, hidden=True, ok_label="Close", timeout=0, allow_copy=False, view_value=value, view_remask_seconds=remask)
+        value = None
+        if result is not True:
+            _diag(EXIT_CANCELLED, "Private view closed; if Copy was used, clipboard/history may retain the value.")
+            return EXIT_CANCELLED
+        return 0
+    except DialogTimeout as exc:
+        raise DialogTimeout(exc.seconds) from None
+    except BadPassword:
+        raise BadPassword("wrong password, or the ciphertext was modified") from None
+    except KeyboardInterrupt:
+        raise
+    except Exception:
+        # Tk/JSON exceptions must not echo a decrypted value, even if an
+        # unexpected backend embeds it in an exception message.
+        raise VaultKitError("safe local private view unavailable; if Copy was used, clipboard/history may retain the value") from None
 
 
 def cmd_capture(a) -> int:
@@ -1681,6 +1835,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pass-fd", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument("--pass-file", default=None, help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_unseal)
+
+    p = sub.add_parser("reveal", aliases=["view"], help="human-only private local graphical view; never prints plaintext")
+    p.add_argument("--language", choices=("auto","zh-CN","en"), default=argparse.SUPPRESS, help="dialog language")
+    p.add_argument("cipher", help="existing local ciphertext file (not stdin)")
+    p.add_argument("--requester", default="", help="who is asking; shown in the dialog")
+    p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="unlock dialog timeout 1..300 seconds")
+    p.add_argument("--remask-seconds", type=int, default=120, help="auto-mask 15..300 seconds, 0 disables timed masking; never auto-closes")
+    p.set_defaults(func=cmd_reveal)
 
     p = sub.add_parser("info", help="show ciphertext header only (no password)")
     p.add_argument("cipher", help="ciphertext file; '-' reads from stdin")
