@@ -68,6 +68,8 @@ command result; an exec child's exit code is passed through unchanged):
 from __future__ import annotations
 
 import argparse
+import contextvars
+import locale
 import base64
 import binascii
 import datetime as _dt
@@ -81,7 +83,43 @@ import sys
 import unicodedata
 from pathlib import Path
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
+
+# UI-only language selection; diagnostics, ciphertext and machine output retain
+# their existing protocol. No translations are applied to caller-provided text.
+_UI_LANGUAGE = contextvars.ContextVar("vaultkit_ui_language", default="en")
+
+def _choose_language(explicit=None):
+    if explicit in ("zh-CN", "en"):
+        return explicit
+    for key in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        value = os.environ.get(key)
+        if value:
+            return "zh-CN" if value.lower().replace("-", "_").startswith(("zh_", "zh.", "chinese")) or value.lower() == "zh" else "en"
+    try:
+        value = locale.getlocale()[0] or ""
+        return "zh-CN" if value.lower().replace("-", "_").startswith(("zh_", "zh.", "chinese")) or value.lower() == "zh" else "en"
+    except (ValueError, TypeError, locale.Error):
+        return "en"
+
+def _ui(en, zh):
+    return zh if _UI_LANGUAGE.get() == "zh-CN" else en
+
+def _step(step, total):
+    return _ui(f"Step {step}/{total}", f"第 {step}/{total} 步")
+
+def _requester_label(requester):
+    return _ui(f"Requested by: {requester} (self-reported, not verified)", f"申请方：{requester}（自行申报，身份未经验证）") if requester else ""
+
+def _button(label):
+    return _ui(label, {"OK":"确定", "Cancel":"取消", "Save":"保存", "Show":"显示", "Hide":"隐藏"}.get(label,label))
+
+def _osa_buttons(script):
+    # Only trusted literal script tokens; never replace caller prompt or argv.
+    for label in ("Cancel","OK","Show","Hide"):
+        script = script.replace('"'+label+'"','"'+_button(label)+'"')
+    return script
+
 # VaultKit's own exit codes live in a reserved 200+ block; the exec child's code passes through.
 EXIT_BAD_PASSWORD = 200   # wrong master password after 3 attempts, or modified ciphertext
 EXIT_CANCELLED = 201      # dialog Cancel / Save not clicked / interrupted
@@ -327,7 +365,7 @@ def _osascript_ask(title: str, prompt: str, hidden: bool = False, timeout: int =
             "  set p to item 2 of argv\n"
             "  try\n"
             '    set r to display dialog p with title t default answer ""' + giving +
-            ' buttons {"Cancel", "OK"} default button "OK" with icon caution\n'
+            ' buttons {"Cancel", "OK"} default button "OK" cancel button "Cancel" with icon caution\n'
             "  on error number -128\n"
             f'    return "{SENTINEL_CANCEL}"\n'
             "  end try\n"
@@ -353,10 +391,10 @@ def _osascript_ask(title: str, prompt: str, hidden: bool = False, timeout: int =
             "    try\n"
             "      if isHidden then\n"
             '        set r to display dialog p with title t default answer txt with hidden answer' + giving +
-            ' buttons {"Cancel", "Show", "OK"} default button "OK" with icon caution\n'
+            ' buttons {"Cancel", "Show", "OK"} default button "OK" cancel button "Cancel" with icon caution\n'
             "      else\n"
             '        set r to display dialog p with title t default answer txt' + giving +
-            ' buttons {"Cancel", "Hide", "OK"} default button "OK" with icon caution\n'
+            ' buttons {"Cancel", "Hide", "OK"} default button "OK" cancel button "Cancel" with icon caution\n'
             "      end if\n"
             "    on error number -128\n"
             f'      return "{SENTINEL_CANCEL}"\n'
@@ -376,7 +414,7 @@ def _osascript_ask(title: str, prompt: str, hidden: bool = False, timeout: int =
             "  end repeat\n"
             "end run"
         )
-    out = _osa_run(script, title, prompt)
+    out = _osa_run(_osa_buttons(script), title, prompt)
     if out == SENTINEL_CANCEL:
         return None
     if out == SENTINEL_TIMEOUT:
@@ -391,7 +429,7 @@ def _osascript_confirm(title: str, prompt: str, ok_label: str = "Save", timeout:
         "  set p to item 2 of argv\n"
         "  set b to item 3 of argv\n"
         "  try\n"
-        '    set r to display dialog p with title t buttons {"Cancel", b} default button b with icon caution'
+        '    set r to display dialog p with title t buttons {"Cancel", b} default button b cancel button "Cancel" with icon caution'
         + _giving_up(timeout) + "\n"
         "  on error number -128\n"
         f'    return "{SENTINEL_CANCEL}"\n'
@@ -403,12 +441,12 @@ def _osascript_confirm(title: str, prompt: str, ok_label: str = "Save", timeout:
         "  return button returned of r\n"
         "end run"
     )
-    out = _osa_run(script, title, prompt, ok_label)
+    out = _osa_run(_osa_buttons(script), title, prompt, _button(ok_label))
     if out == SENTINEL_CANCEL:
         return False
     if out == SENTINEL_TIMEOUT:
         raise DialogTimeout(timeout)
-    return out == ok_label
+    return out == _button(ok_label)
 
 
 class _TkUnavailable(VaultKitError):
@@ -474,8 +512,15 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
         raise _TkUnavailable(f"cannot open a Tk window: {exc}") from exc
     bg, fg, border, focus = "#ffffff", "#1d1d1f", "#c7c7cc", "#0a84ff"
     try:
-        root.title(title)
+        # Validate both collapsed and expanded layouts before presenting any
+        # approval control. Unsupported geometry must never become an approval.
+        root.withdraw()
+        screen_h = root.winfo_screenheight()
+        screen_w = root.winfo_screenwidth()
+        if screen_w < 640 or screen_h < 480:
+            raise VaultKitError("display too small for safe approval (minimum 640x480); use a larger desktop")
         _icon = _set_window_icon(root, tk)
+        root.title(title)
         root.configure(bg=bg)
         root.resizable(False, False)
         try:
@@ -488,11 +533,24 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
             f.configure(size=size)
             return f
 
-        state = {"value": None, "closed": False, "timed_out": False}
+        state = {"value": None, "closed": False, "timed_out": False, "layout_error": False}
         timer = {"id": None}
+        placed = {"geometry": None, "expanded_req": None}
 
         def _ok(event=None):
             if state["closed"]:
+                return
+            # Recheck after a screen/DPI change, before reading any typed
+            # credential (also used by Return and Save confirmation).
+            try:
+                root.update_idletasks()
+                safe = not state["closed"] and _layout_fits(approval=True)
+            except Exception:
+                safe = False
+            if not safe:
+                if not state["closed"]:
+                    state["layout_error"] = True
+                    _cancel()
                 return
             state["value"] = ent.get() if ent is not None else True
             state["closed"] = True
@@ -521,12 +579,34 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
             state["closed"] = True
             root.destroy()
 
+        w = min(500, screen_w - 40)
+        max_h = max(200, screen_h - 80)
         body = tk.Frame(root, bg=bg, padx=20, pady=16)
         body.pack(fill="both", expand=True)
         label_font = _font(13)
-        prompt = _fit_path_lines(prompt, label_font.measure, 446)
-        tk.Label(body, text=prompt, justify="left", anchor="w", bg=bg, fg=fg,
-                 wraplength=450, font=label_font).pack(fill="x")
+        prompt = _fit_path_lines(prompt, label_font.measure, w - 54)
+        label = tk.Label(body, text=prompt, justify="left", anchor="w", bg=bg, fg=fg,
+                         wraplength=w - 50, font=label_font)
+        # Keep the input and approval buttons visible on small displays. A long
+        # prompt is still complete, in a read-only vertically scrollable box.
+        # Reserve room for an expanded command rather than cutting the window.
+        reserve = 340 if expand_text else 150
+        prompt_budget = max(60, max_h - reserve)
+        if label.winfo_reqheight() > prompt_budget:
+            label.destroy()
+            scroll_prompt = tk.Frame(body, bg=bg)
+            scroll_prompt.pack(fill="x")
+            prompt_lines = max(2, (prompt_budget - 16) // max(1, label_font.metrics("linespace")))
+            prompt_text = tk.Text(scroll_prompt, height=prompt_lines, width=1, wrap="word",
+                                  font=label_font, bd=1, relief="solid", bg=bg, fg=fg, padx=5, pady=4)
+            prompt_sb = tk.Scrollbar(scroll_prompt, orient="vertical", command=prompt_text.yview)
+            prompt_text.configure(yscrollcommand=prompt_sb.set)
+            prompt_text.insert("1.0", prompt)
+            prompt_text.configure(state="disabled")
+            prompt_sb.pack(side="right", fill="y")
+            prompt_text.pack(side="left", fill="both", expand=True)
+        else:
+            label.pack(fill="x")
 
         ent = None
         if has_entry:
@@ -545,11 +625,11 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
             # their shortcuts are swallowed, so the value stays out of the clipboard.
             menu = tk.Menu(ent, tearoff=0)
             if allow_copy:
-                menu.add_command(label="Cut", command=lambda: ent.event_generate("<<Cut>>"))
-                menu.add_command(label="Copy", command=lambda: ent.event_generate("<<Copy>>"))
-            menu.add_command(label="Paste", command=lambda: ent.event_generate("<<Paste>>"))
+                menu.add_command(label=_ui("Cut","剪切"), command=lambda: ent.event_generate("<<Cut>>"))
+                menu.add_command(label=_ui("Copy","复制"), command=lambda: ent.event_generate("<<Copy>>"))
+            menu.add_command(label=_ui("Paste","粘贴"), command=lambda: ent.event_generate("<<Paste>>"))
             menu.add_separator()
-            menu.add_command(label="Select All", command=lambda: (ent.selection_range(0, "end"), ent.icursor("end")))
+            menu.add_command(label=_ui("Select All","全选"), command=lambda: (ent.selection_range(0, "end"), ent.icursor("end")))
             if not allow_copy:
                 def _no_copy(event=None):
                     return "break"
@@ -606,10 +686,10 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
         if expand_text:
             exp_btn = tk.Button(body, bd=0, relief="flat", highlightthickness=0, bg=bg, fg=focus,
                                 activeforeground=focus, cursor="hand2", font=_font(12),
-                                text=f"▸ Show full command ({len(expand_text)} chars)")
+                                text=_ui(f"▸ Show full command ({len(expand_text)} chars)", f"▸ 查看完整命令（{len(expand_text)} 字符）"))
             exp_btn.pack(anchor="w", pady=(8, 0))
             exp_holder = tk.Frame(body, bg=bg)
-            exp_txt = tk.Text(exp_holder, height=9, width=46, wrap="word", font=_font(11),
+            exp_txt = tk.Text(exp_holder, height=7, width=1, wrap="word", font=_font(11),
                               bd=1, relief="solid", bg="#ffffff", fg=fg, padx=8, pady=6)
             exp_sb = tk.Scrollbar(exp_holder, orient="vertical", command=exp_txt.yview)
             exp_txt.configure(yscrollcommand=exp_sb.set)
@@ -620,8 +700,8 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
 
         bar = tk.Frame(body, bg=bg)
         bar.pack(fill="x", pady=(12, 0))
-        tk.Button(bar, text=ok_label, width=9, font=_font(13), command=_ok).pack(side="right")
-        tk.Button(bar, text="Cancel", width=9, font=_font(13), command=_cancel).pack(
+        tk.Button(bar, text=_button(ok_label), width=9, font=_font(13), command=_ok).pack(side="right")
+        tk.Button(bar, text=_button("Cancel"), width=9, font=_font(13), command=_cancel).pack(
             side="right", padx=(0, 10))
 
         root.bind("<Return>", _ok)
@@ -630,13 +710,45 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
         if timeout:
             timer["id"] = root.after(int(timeout) * 1000, _on_timeout)
 
+        def _layout_fits(*, approval=False):
+            # Tk reports the current effective desktop dimensions. Never
+            # authorize using only the snapshot taken before the dialog mapped.
+            try:
+                cw, ch = root.winfo_screenwidth(), root.winfo_screenheight()
+                if cw < 640 or ch < 480:
+                    return False
+                req_w, req_h = root.winfo_reqwidth(), max(root.winfo_reqheight(), 140)
+                if req_w > min(w, cw - 40) or req_h > ch - 80:
+                    return False
+                if approval:
+                    # The full command must still be available when collapsed.
+                    if placed["expanded_req"] is not None:
+                        ew, eh = placed["expanded_req"]
+                        if ew > min(w, cw - 40) or eh > ch - 80:
+                            return False
+                    actual = placed["geometry"]
+                    if root.winfo_ismapped():
+                        actual = (root.winfo_width(), root.winfo_height(),
+                                  root.winfo_x(), root.winfo_y())
+                    if actual is None:
+                        return False
+                    aw, ah, ax, ay = actual
+                    if (req_w > aw or req_h > ah or aw > cw - 40 or ah > ch - 80
+                            or ax < 0 or ay < 0 or ax + aw > cw or ay + ah > ch):
+                        return False
+                return True
+            except Exception:
+                return False
+        def _place(hh, xx, yy):
+            root.geometry(f"{w}x{hh}+{xx}+{yy}")
+            placed["geometry"] = (w, hh, xx, yy)
+        no_layout = "dialog contents cannot fit safely on this display; no approval shown"
         root.update_idletasks()
-        w = 500
-        screen_h = root.winfo_screenheight()
-        max_h = max(200, screen_h - 80)     # keep the window (and its buttons) on screen
-        x = max(0, (root.winfo_screenwidth() - w) // 2)
+        if not _layout_fits():
+            raise VaultKitError(no_layout)
+        x = max(0, (screen_w - w) // 2)
         y = max(0, (screen_h - max(root.winfo_reqheight(), 140)) // 3)
-        root.geometry(f"{w}x{min(max(root.winfo_reqheight(), 140), max_h)}+{x}+{y}")
+        _place(max(root.winfo_reqheight(), 140), x, y)
 
         if exp_btn is not None:
             exp_state = {"open": False}
@@ -644,23 +756,45 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
             def _toggle_full(event=None):
                 if exp_state["open"]:
                     exp_holder.pack_forget()
-                    exp_btn.config(text=f"▸ Show full command ({len(expand_text)} chars)")
+                    exp_btn.config(text=_ui(f"▸ Show full command ({len(expand_text)} chars)", f"▸ 查看完整命令（{len(expand_text)} 字符）"))
                 else:
                     exp_holder.pack(fill="both", expand=False, pady=(6, 0), before=bar)
-                    exp_btn.config(text="▾ Hide full command")
+                    exp_btn.config(text=_ui("▾ Hide full command","▾ 收起完整命令"))
                 exp_state["open"] = not exp_state["open"]
                 root.update_idletasks()
-                hh = min(max(root.winfo_reqheight(), 140), max_h)
-                yy = max(0, min(y, screen_h - hh - 40))
-                root.geometry(f"{w}x{hh}+{x}+{yy}")
+                if not _layout_fits():
+                    state["layout_error"] = True
+                    _cancel()
+                    return
+                hh = max(root.winfo_reqheight(), 140)
+                if exp_state["open"]:
+                    placed["expanded_req"] = (root.winfo_reqwidth(), hh)
+                cw, ch = root.winfo_screenwidth(), root.winfo_screenheight()
+                xx = max(0, (cw - w) // 2)
+                yy = max(0, min(y, ch - hh - 40))
+                _place(hh, xx, yy)
 
             exp_btn.config(command=_toggle_full)
+            # Probe the expanded layout while still withdrawn; an OK button
+            # must not be made available if the full command cannot fit.
+            exp_holder.pack(fill="both", expand=False, pady=(6, 0), before=bar)
+            root.update_idletasks()
+            if not _layout_fits():
+                raise VaultKitError(no_layout)
+            placed["expanded_req"] = (root.winfo_reqwidth(), max(root.winfo_reqheight(), 140))
+            exp_holder.pack_forget()
+            root.update_idletasks()
+        if not _layout_fits(approval=True):
+            raise VaultKitError(no_layout)
+        root.deiconify()
         root.lift()
         root.focus_force()
         if ent is not None:
             ent.focus_set()
         root.grab_set()
         root.wait_window(root)
+        if state["layout_error"]:
+            raise VaultKitError("dialog contents cannot fit safely on this display; no approval granted")
         if state["timed_out"]:
             raise DialogTimeout(timeout)
         return state["value"]
@@ -715,7 +849,8 @@ def dialog_confirm(title: str, prompt: str, ok_label: str = "Save", timeout: int
 
 
 def _dlg_title(what: str, step: int = 0, total: int = 0) -> str:
-    return f"VaultKit · {what} — Step {step}/{total}" if step and total else f"VaultKit · {what}"
+    label = _ui(what, {"Capture":"录入凭据","Encrypt":"设置主密码","Confirm":"确认保存","One-time input":"一次性输入"}.get(what,what))
+    return f"VaultKit · {label} — {_step(step,total)}" if step and total else f"VaultKit · {label}"
 
 
 def _dlg_body(*lines: str) -> str:
@@ -817,7 +952,7 @@ def _fit_path_lines(prompt: str, measure, max_px: int) -> str:
     whole path pieces at a time (at '/' / '\\', alternating head and tail) so the
     ellipsis lands between folder names instead of cutting a name or a date in half.
     """
-    tags = ("  file    : ", "  folder  : ")
+    tags = ("  file    : ", "  folder  : ", "文件：", "目录：")
     out = []
     for line in prompt.split("\n"):
         for tag in tags:
@@ -875,26 +1010,26 @@ def ask_new_password(requester: str = "", timeout: int = 0, step: int = 0, total
     """Set a new master password (>= 8 chars, typed twice). Retries inside the dialog; None on cancel."""
     notice = ""
     requester = _one_line(requester, 60)
-    head = [f"Step {step}/{total}" if step and total else "",
-            f"Requested by: {requester} (self-reported, not verified)" if requester else ""]
+    head = [_step(step,total) if step and total else "",
+            _requester_label(requester)]
     while True:
         prompt = _dlg_body(
             *head, notice,
-            "Choose the master password that will lock this ciphertext (at least 8 characters).",
-            "It is never stored: if it is lost, the ciphertext cannot be recovered.",
+            _ui("Choose the master password that will lock this ciphertext (at least 8 characters).","设置加密主密码（输入 1/2，至少 8 个字符），不是该服务的登录密码。"),
+            _ui("It is never stored: if it is lost, the ciphertext cannot be recovered.","主密码不会被保存；丢失后无法恢复密文。"),
         )
         pw = dialog_ask(_dlg_title("Encrypt", step, total), prompt, hidden=True, timeout=timeout)
         if pw is None:
             return None
         if len(pw) < 8:
-            notice = "That password was shorter than 8 characters — please choose another."
+            notice = _ui("That password was shorter than 8 characters — please choose another.","主密码不足 8 个字符，请重新设置。")
             continue
-        prompt2 = _dlg_body(*head, "Type the same master password again to confirm.")
+        prompt2 = _dlg_body(*head, _ui("Type the same master password again to confirm.","确认加密主密码（输入 2/2），请再次输入相同密码。"))
         pw2 = dialog_ask(_dlg_title("Encrypt", step, total), prompt2, hidden=True, timeout=timeout)
         if pw2 is None:
             return None
         if pw2 != pw:
-            notice = "The two entries did not match — please start over."
+            notice = _ui("The two entries did not match — please start over.","两次主密码不一致，请重新设置。")
             continue
         return pw
 
@@ -912,18 +1047,18 @@ def ask_unlock_decrypt(env: dict, requester: str = "", timeout: int = 0, attempt
     purpose = _one_line(purpose, 160)
     # target comes already escaped and bounded from _exec_view(); do not re-collapse its
     # spaces or cap it here -- that would silently cut the preview again.
-    head = [f"Requested by: {requester} (self-reported, not verified)" if requester else "",
-            f"Purpose (self-reported by requester): {purpose}" if purpose else "",
-            f"Will run: {target}" if target else ""]
+    head = [_requester_label(requester),
+            _ui(f"Purpose (self-reported by requester): {purpose}",f"用途（申请方自行申报）：{purpose}") if purpose else "",
+            _ui(f"Will run: {target}",f"将执行：{target}") if target else ""]
     for i in range(attempts):
-        prompt = _dlg_body(*head, notice, f"Enter the master password to unlock {env['cred_id']}.")
-        pw = dialog_ask("VaultKit · Unlock", prompt, hidden=True, timeout=timeout, expand_text=expand_text)
+        prompt = _dlg_body(*head, notice, _ui(f"Enter the master password to unlock {env['cred_id']}.",f"请输入凭据 {env['cred_id']} 的解密主密码（不是服务登录密码）。"))
+        pw = dialog_ask(_ui("VaultKit · Unlock","VaultKit · 解锁凭据"), prompt, hidden=True, timeout=timeout, expand_text=expand_text)
         if pw is None:
             return None
         try:
             return decrypt_envelope(env, pw)
         except BadPassword:
-            notice = f"Wrong password (attempt {i + 1} of {attempts}) — try again, or click Cancel."
+            notice = _ui(f"Wrong password (attempt {i + 1} of {attempts}) — try again, or click Cancel.",f"主密码错误（第 {i + 1}/{attempts} 次），请重试或取消。")
     raise BadPassword("wrong password, or the ciphertext was modified")
 
 
@@ -1051,7 +1186,7 @@ def cmd_unseal(a) -> int:
         data = decrypt_envelope(env, _read_password(a))
     else:
         data = ask_unlock_decrypt(env, requester=getattr(a, "requester", "") or "", timeout=_timeout(a),
-                                  purpose="unseal: print the decrypted record to stdout")
+                                  purpose=_ui("unseal: print the decrypted record to stdout","解密：将完整明文记录输出到标准输出（调用方可读取）"))
         if data is None:
             _diag(EXIT_CANCELLED, "Cancelled. Nothing was saved and no command was started.")
             return EXIT_CANCELLED
@@ -1082,7 +1217,7 @@ def cmd_capture(a) -> int:
     if use_dialog_values:
         total = (1 if need_user else 0) + 1 + (1 if use_dialog_pw else 0) + (1 if confirm_page else 0)
     step = 0
-    head = [f"Requested by: {requester}" if requester else ""]
+    head = [_requester_label(requester)]
 
     if use_dialog_values:
         if need_user:
@@ -1090,9 +1225,9 @@ def cmd_capture(a) -> int:
             notice = ""
             while True:
                 prompt = _dlg_body(
-                    f"Step {step}/{total}", *head, notice,
-                    f"Enter the username for {a.id}{where}.",
-                    "It is stored as plain metadata (not a secret). Leave it empty if there is none.",
+                    _step(step,total), *head, notice,
+                    _ui(f"Enter the username for {a.id}{where}.",f"请输入凭据 {a.id}{where} 的用户名。"),
+                    _ui("It is stored as plain metadata (not a secret). Leave it empty if there is none.","用户名作为普通信息保存（不属于秘密）；没有可留空。"),
                 )
                 u = dialog_ask(_dlg_title("Capture", step, total), prompt, hidden=False, timeout=timeout)
                 if u is None:
@@ -1104,17 +1239,17 @@ def cmd_capture(a) -> int:
         notice = ""
         while True:
             prompt = _dlg_body(
-                f"Step {step}/{total}", *head, notice,
-                f"Enter the secret for {a.id}{where}.",
-                hint,
-                "It goes straight into the encrypted record — never printed, never shown to the agent.",
+                _step(step,total), *head, notice,
+                _ui(f"Enter the secret for {a.id}{where}.",f"请输入凭据 {a.id}{where} 的凭据值（服务密码、API 密钥等），不是加密主密码。"),
+                _ui(hint,f"输入提示：{hint}") if hint else "",
+                _ui("It goes straight into the encrypted record — never printed, never shown to the agent.","凭据值直接加密保存，不会打印，也不会显示给 Agent。"),
             )
             secret = dialog_ask(_dlg_title("Capture", step, total), prompt, hidden=True, timeout=timeout)
             if secret is None:
                 _diag(EXIT_CANCELLED, "Cancelled. Nothing was saved and no command was started.")
                 return EXIT_CANCELLED
             if secret == "":
-                notice = "The secret was empty — nothing captured yet. Please enter it again."
+                notice = _ui("The secret was empty — nothing captured yet. Please enter it again.","凭据值为空，尚未录入，请重新输入。")
                 continue
             break
     else:
@@ -1158,17 +1293,17 @@ def cmd_capture(a) -> int:
     if confirm_page:
         step += 1
         summary = _dlg_body(
-            f"Step {step}/{total}", *head,
-            "Save this credential?",
-            f"  cred_id : {a.id}",
-            f"  system  : {a.system or '-'}",
-            f"  kind    : {a.kind}",
-            f"  username: {username or '(none)'}",
-            f"  secret  : hidden, {len(secret)} characters",
-            f"  file    : {_short_path(out.name)}",
-            f"  folder  : {_short_path(str(out.parent))}",
-            f"  size    : {len(text_bytes)} bytes   sha256: {fp}",
-            "Cancel discards it; nothing is written.",
+            _step(step,total), *head,
+            _ui("Save this credential?","确认保存此凭据？"),
+            _ui(f"  cred_id : {a.id}",f"凭据编号：{a.id}"),
+            _ui(f"  system  : {a.system or '-'}",f"服务：{a.system or '-'}"),
+            _ui(f"  kind    : {a.kind}",f"类型：{a.kind}"),
+            _ui(f"  username: {username or '(none)'}",f"用户名：{username or '（无）'}"),
+            _ui(f"  secret  : hidden, {len(secret)} characters",f"凭据值：已隐藏（{len(secret)} 个字符）"),
+            _ui(f"  file    : {_short_path(out.name)}",f"文件：{_short_path(out.name)}"),
+            _ui(f"  folder  : {_short_path(str(out.parent))}",f"目录：{_short_path(str(out.parent))}"),
+            _ui(f"  size    : {len(text_bytes)} bytes   sha256: {fp}",f"密文：{len(text_bytes)} 字节 · SHA-256：{fp}"),
+            _ui("Cancel discards it; nothing is written.","点击取消将放弃此次录入，不写入任何文件。"),
         )
         if not dialog_confirm(_dlg_title("Confirm", step, total), summary, ok_label="Save", timeout=timeout):
             _diag(EXIT_CANCELLED, "Cancelled. Nothing was saved and no command was started.")
@@ -1287,7 +1422,7 @@ def _quoted_preview(arg: str, per_arg: int = 32) -> tuple[str, bool]:
     if not shown:                       # a single unit longer than the budget
         shown = units[:1]
     hidden = len(units) - len(shown)
-    return '"' + "".join(shown) + f'…(+{hidden} chars)"', True
+    return '"' + "".join(shown) + _ui(f'…(+{hidden} chars)"',f'…（另 {hidden} 字符）"'), True
 
 
 def _exec_view(cmd: list[str], per_arg: int = 32, max_total: int = 480) -> tuple[str, bool]:
@@ -1304,13 +1439,13 @@ def _exec_view(cmd: list[str], per_arg: int = 32, max_total: int = 480) -> tuple
     prog, truncated = _quoted_preview(cmd[0], per_arg + 8)
     args = cmd[1:]
     if not args:
-        return f"{prog} (0 args)", truncated
+        return _ui(f"{prog} (0 args)",f"{prog}（0 个参数）"), truncated
     pieces = []
     for a in args:
         piece, cut = _quoted_preview(a, per_arg)
         truncated = truncated or cut
         pieces.append(piece)
-    head = f"{prog} ({len(args)} arg{'s' if len(args) != 1 else ''}):"
+    head = _ui(f"{prog} ({len(args)} arg{'s' if len(args) != 1 else ''}):",f"{prog}（{len(args)} 个参数）：")
     out = head
     used = len(head)
     for i, piece in enumerate(pieces):
@@ -1319,7 +1454,7 @@ def _exec_view(cmd: list[str], per_arg: int = 32, max_total: int = 480) -> tuple
             used += 1 + len(piece)
             continue
         rest = pieces[i:]
-        out += f" … (+{len(rest)} more arg{'s' if len(rest) != 1 else ''}, {sum(len(p) for p in rest)} chars not shown)"
+        out += _ui(f" … (+{len(rest)} more arg{'s' if len(rest) != 1 else ''}, {sum(len(p) for p in rest)} chars not shown)",f" …（另 {len(rest)} 个参数，{sum(len(p) for p in rest)} 字符未展示）")
         truncated = True
         break
     return out, truncated
@@ -1338,8 +1473,8 @@ def _exec_full(cmd: list[str]) -> str:
     in the real command is hidden, split ambiguously or silently changed.
     """
     args = cmd[1:]
-    lines = [f"Program: {_quote_arg(cmd[0])}",
-             f"Arguments: {len(args)}" + ("" if args else " (none)")]
+    lines = [_ui(f"Program: {_quote_arg(cmd[0])}",f"程序：{_quote_arg(cmd[0])}"),
+             _ui(f"Arguments: {len(args)}" + ("" if args else " (none)"),f"参数：{len(args)}" + ("" if args else "（无）"))]
     for i, arg in enumerate(args, 1):
         lines.append(f"{i:>2}. {_quote_arg(arg)}")
     return "\n".join(lines)
@@ -1367,7 +1502,7 @@ def cmd_exec(a) -> int:
     requester = _one_line(getattr(a, "requester", "") or "", 60)
     hint = _one_line(getattr(a, "hint", "") or "", 120)
     label = _one_line(getattr(a, "label", "") or "", 160)
-    head = [f"Requested by: {requester} (self-reported, not verified)" if requester else ""]
+    head = [_requester_label(requester)]
     target_text, cut = _exec_view(cmd)
     expand = _exec_full(cmd) if cut else ""
     username = None
@@ -1405,9 +1540,9 @@ def cmd_exec(a) -> int:
                 notice = ""
                 while True:
                     prompt = _dlg_body(
-                        f"Step {step}/{total}", *head, notice, label,
-                        f"Will run: {target_text}",
-                        f"Enter the username for this one-time use. NOT saved; passed only as ${a.user_env}.",
+                        _step(step,total), *head, notice, _ui(label,f"用途（申请方自行申报）：{label}"),
+                        _ui(f"Will run: {target_text}",f"将执行：{target_text}"),
+                        _ui(f"Enter the username for this one-time use. NOT saved; passed only as ${a.user_env}.",f"请输入本次使用的用户名；不保存，仅传给命令的 ${a.user_env}。"),
                     )
                     u = dialog_ask(_dlg_title("One-time input", step, total), prompt, hidden=False,
                                    timeout=timeout, expand_text=expand)
@@ -1415,7 +1550,7 @@ def cmd_exec(a) -> int:
                         _diag(EXIT_CANCELLED, "Cancelled. Nothing was saved and no command was started.")
                         return EXIT_CANCELLED
                     if not u.strip():
-                        notice = "The username was empty — it is required for --user-env. Please enter it again."
+                        notice = _ui("The username was empty — it is required for --user-env. Please enter it again.","用户名为空，本次操作需要用户名，请重新输入。")
                         continue
                     username = u.strip()
                     break
@@ -1423,10 +1558,10 @@ def cmd_exec(a) -> int:
             notice = ""
             while True:
                 prompt = _dlg_body(
-                    f"Step {step}/{total}", *head, notice, label, hint,
-                    f"Will run: {target_text}",
-                    f"Enter the one-time value. NOT saved; passed only to the launched command as ${senv}.",
-                    "Do not paste this into chat.",
+                    _step(step,total), *head, notice, _ui(label,f"用途（申请方自行申报）：{label}"), _ui(hint,f"输入提示：{hint}") if hint else "",
+                    _ui(f"Will run: {target_text}",f"将执行：{target_text}"),
+                    _ui(f"Enter the one-time value. NOT saved; passed only to the launched command as ${senv}.",f"请输入一次性凭据值；不保存，仅传给即将启动的命令的 ${senv}。"),
+                    _ui("Do not paste this into chat.","请勿将此值发送到聊天中。"),
                 )
                 secret = dialog_ask(_dlg_title("One-time input", step, total), prompt, hidden=True,
                                     timeout=timeout, expand_text=expand)
@@ -1434,7 +1569,7 @@ def cmd_exec(a) -> int:
                     _diag(EXIT_CANCELLED, "Cancelled. Nothing was saved and no command was started.")
                     return EXIT_CANCELLED
                 if secret == "":
-                    notice = "The value was empty — the command was not started. Please enter it again."
+                    notice = _ui("The value was empty — the command was not started. Please enter it again.","输入值为空，命令尚未启动，请重新输入。")
                     continue
                 break
         if not secret:
@@ -1524,9 +1659,11 @@ class _Parser(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     ap = _Parser(prog="vaultkit", description="Encrypt credential records as portable text ciphertext (stateless)")
     ap.add_argument("--version", action="store_true", help="show version")
+    ap.add_argument("--language", choices=("auto","zh-CN","en"), default="auto", help="dialog language")
     sub = ap.add_subparsers(dest="cmd")
 
     p = sub.add_parser("seal", help="encrypt a plaintext file into text ciphertext (password dialog twice)")
+    p.add_argument("--language", choices=("auto","zh-CN","en"), default=argparse.SUPPRESS, help="dialog language")
     p.add_argument("plain", help="plaintext file path (JSON recommended)")
     p.add_argument("-o", "--out", required=True, help="output ciphertext file (must not exist)")
     p.add_argument("--id", required=True, help="credential id, e.g. CRED-EXAMPLE-01; bound during decryption")
@@ -1537,6 +1674,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_seal)
 
     p = sub.add_parser("unseal", help="decrypt and print the plaintext to stdout (one password dialog)")
+    p.add_argument("--language", choices=("auto","zh-CN","en"), default=argparse.SUPPRESS, help="dialog language")
     p.add_argument("cipher", help="ciphertext file; '-' reads from stdin")
     p.add_argument("--requester", default="", help="who is asking; shown in the dialog")
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds before a dialog gives up (0 = never)")
@@ -1549,6 +1687,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_info)
 
     p = sub.add_parser("capture", help="seal a credential typed by the human in the dialog (no plaintext file, never printed)")
+    p.add_argument("--language", choices=("auto","zh-CN","en"), default=argparse.SUPPRESS, help="dialog language")
     p.add_argument("--id", required=True, help="credential id, e.g. CRED-EXAMPLE-01")
     p.add_argument("-o", "--out", required=True, help="output ciphertext file (must not exist)")
     p.add_argument("--system", default="", help="system / service name (non-secret metadata)")
@@ -1569,6 +1708,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_capture)
 
     p = sub.add_parser("exec", help="run a command with a secret injected via env (one-time dialog input, or --from stored ciphertext)")
+    p.add_argument("--language", choices=("auto","zh-CN","en"), default=argparse.SUPPRESS, help="dialog language")
     p.add_argument("--label", required=True, help="what the value is for; shown in the dialog and the audit line")
     p.add_argument("--from", dest="from_file", default=None, help="use a stored ciphertext record instead of asking for a value")
     p.add_argument("--ask-username", action="store_true", help="also ask the human for a username (with --user-env)")
@@ -1602,6 +1742,7 @@ def main(argv: list[str] | None = None) -> int:
     if not getattr(a, "cmd", None):
         ap.print_help()
         return 0
+    token = _UI_LANGUAGE.set(_choose_language(a.language))
     try:
         return int(a.func(a) or 0)
     except DialogTimeout as exc:
@@ -1619,6 +1760,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         _diag(EXIT_CANCELLED, "Cancelled before any command was started; nothing was run.")
         return EXIT_CANCELLED
+    finally:
+        _UI_LANGUAGE.reset(token)
 
 
 if __name__ == "__main__":

@@ -56,7 +56,7 @@ def _pipe_line(text):
 
 def run_cli(args, pass_pw=None, stdin_bytes=None, values=None, env=None):
     """Run the CLI. Tests inject the hidden --pass-fd / --values-fd channels (never CLI flags in real use)."""
-    full = [sys.executable, str(HERE / "vaultkit.py")]
+    full = [sys.executable, str(HERE / "vaultkit.py"), "--language", "en"]
     extra = []
     pass_fds = []
     fds_to_close = []

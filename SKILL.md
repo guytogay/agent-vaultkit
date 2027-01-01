@@ -122,3 +122,7 @@ VaultKit's own outcomes use the `200`–`204` block. A command may itself exit w
 ## If the tool is not available
 
 Clone this repository (or download its files), install the dependency (`python3 -m pip install "cryptography>=44"`, or `--no-index --find-links wheels` if you have the bundled wheels), and run `python3 vaultkit.py`.
+
+## Dialog language / 弹窗语言
+
+The human-facing dialogs use Chinese for a Chinese locale, otherwise English. Pass `--language zh-CN` or `--language en` on seal/unseal/capture/exec (before the child command's `--`) to choose explicitly. The UI distinguishes the service credential value from the encryption master password; requester and purpose are self-reported. The machine-readable stdout/stderr protocol, exit codes, cryptography and command argument safety rules above are unchanged. Do not translate or alter the actual values and arguments.
