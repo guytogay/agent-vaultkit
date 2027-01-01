@@ -19,6 +19,12 @@ description: Use VaultKit to encrypt or decrypt credential records. Use when a t
 5. Do not modify the tool itself. Before running, verify `SHA256SUMS` from this repository.
 6. Without a graphical login session (headless or cloud), do not call `unseal`; ask the user to run it on a machine with a desktop session.
 
+## Required runtime selection (before any human prompt)
+
+- Select the device's **explicit previously validated interpreter path** `<P>`; never assume PATH `python3`, particularly macOS `/usr/bin/python3` (often Python 3.9/Tk 8.5). Run `<P> <path-to>/vaultkit.py runtime-check` after the SHA256SUMS check. Require exit 0 and `full_gui_eligible:true` for the full Tk UI. It only checks versions without opening a GUI; it is not proof of screen layout or a graphical login session. Reuse this explicit interpreter for the actual command; refresh the check when interpreter/tool version changes.
+- Full GUI requires Python 3.10+, Tcl/Tk 8.6+ and `cryptography>=44` (prefer the device's previously validated Tk 9 runtime). If the check fails, stop before the prompt and identify the correct installed runtime; do not retry a blank dialog. On Mac a deliberately selected, already-supported safe short AppleScript fallback is separate, not a silent substitute for old Tk; complete previews and human-only reveal retain existing fail-closed restrictions.
+- Keep the validated interpreter outside Vault in the device's managed runtime directory. A device owner may maintain a **stable, explicitly promoted local alias**, for example `$HOME/.shuangku/vaultkit-runtime/current/venv/bin/python` (macOS) or `$HOME/.shuangku/vaultkit-runtime/current/venv/Scripts/python.exe` (Windows). Promote it only after validating the actual GUI and local interpreter, and rerun `runtime-check` after a pointer/runtime/tool change. When this alias is not yet established, use the exact already-validated device path recorded in its runtime guide; do not guess or auto-install. Never install dependencies into the system Python or execute an arbitrary discovered interpreter. Replace `<P>` in examples below with its exact path.
+
 ## Decide: reusable credential vs one-time value (agent decides, do not ask)
 
 Before you ask the human for anything, classify the value yourself:
@@ -35,7 +41,7 @@ Before you ask the human for anything, classify the value yourself:
 ### Storing a reusable credential from a dialog
 
 ```bash
-python3 <path-to>/vaultkit.py capture --id CRED-<SYSTEM>-NN -o <file.vk> \
+<P> <path-to>/vaultkit.py capture --id CRED-<SYSTEM>-NN -o <file.vk> \
     --system "<service>" --kind <password|api_key|token|login> [--ask-username] \
     [--requester "<who is asking, e.g. your agent name>"] [--hint "<expected format, e.g. ghp_...>"] \
     [--url <url>] [--scope "<scope>"] [--note "<note>"] [--timeout 300] [--json]
@@ -53,7 +59,7 @@ python3 <path-to>/vaultkit.py capture --id CRED-<SYSTEM>-NN -o <file.vk> \
 ### Passing a one-time value (nothing is stored)
 
 ```bash
-python3 <path-to>/vaultkit.py exec --label "<what it is for>" [--requester "<agent>"] [--hint "<format>"] \
+<P> <path-to>/vaultkit.py exec --label "<what it is for>" [--requester "<agent>"] [--hint "<format>"] \
     [--timeout 300] -- <command...>
 ```
 
@@ -65,7 +71,7 @@ python3 <path-to>/vaultkit.py exec --label "<what it is for>" [--requester "<age
 ### Using a stored credential without reading it
 
 ```bash
-python3 <path-to>/vaultkit.py exec --label "<what it is for>" --from <file.vk> \
+<P> <path-to>/vaultkit.py exec --label "<what it is for>" --from <file.vk> \
     [--user-env VAULTKIT_USER] -- <command...>
 ```
 
@@ -76,7 +82,7 @@ The unlock dialog shows the credential id, your `--label` as **Purpose (self-rep
 1. Obtain the ciphertext text from wherever it is stored (a file or a fenced code block). When it comes from stdin, pipe it to `unseal -` instead of saving a copy:
 
    ```bash
-   python3 <path-to>/vaultkit.py unseal <file-or->
+   <P> <path-to>/vaultkit.py unseal <file-or->
    ```
 
 2. The command opens a password dialog; after the human enters the password it prints the JSON record to stdout.
@@ -89,7 +95,7 @@ The unlock dialog shows the credential id, your `--label` as **Purpose (self-rep
 2. Pick a unique id (`CRED-<SYSTEM>-NN`) and run:
 
    ```bash
-   python3 <path-to>/vaultkit.py seal <temp-json> -o <target.vk> --id <CRED-ID>
+   <P> <path-to>/vaultkit.py seal <temp-json> -o <target.vk> --id <CRED-ID>
    ```
 
    The dialog asks the human for the password twice.
@@ -121,7 +127,7 @@ VaultKit's own outcomes use the `200`–`204` block. A command may itself exit w
 
 ## If the tool is not available
 
-Clone this repository (or download its files), install the dependency (`python3 -m pip install "cryptography>=44"`, or `--no-index --find-links wheels` if you have the bundled wheels), and run `python3 vaultkit.py`.
+Clone this repository (or download its files), install the dependency (`python3 -m pip install "cryptography>=44"`, or `--no-index --find-links wheels` if you have the bundled wheels), and run `<P> vaultkit.py runtime-check` first, followed by `<P> vaultkit.py` with the same verified interpreter.
 
 ## Dialog language / 弹窗语言
 

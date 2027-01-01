@@ -6,7 +6,7 @@ It is a single stateless CLI: it never stores your password, keeps no cache, and
 
 ## Quick start
 
-Requires Python 3.10+ and the `cryptography` package (see [Install](#install)).
+Requires Python 3.10+ and the `cryptography` package (see [Install](#install)). In every example `<P>` means the exact validated Python interpreter path, not a literal shell argument; select it with the no-GUI `runtime-check` described below.
 
 ```console
 $ cat cred.json
@@ -22,13 +22,13 @@ $ cat cred.json
 }
 
 # Encrypt: prompts for a password twice, writes the ciphertext file (never overwrites)
-$ python3 vaultkit.py seal cred.json -o CRED-EXAMPLE-01.vk --id CRED-EXAMPLE-01
+$ <P> vaultkit.py seal cred.json -o CRED-EXAMPLE-01.vk --id CRED-EXAMPLE-01
 
 # Decrypt: prompts once, prints the JSON record to stdout
-$ python3 vaultkit.py unseal CRED-EXAMPLE-01.vk
+$ <P> vaultkit.py unseal CRED-EXAMPLE-01.vk
 
 # Inspect the header without decrypting (no password needed)
-$ python3 vaultkit.py info CRED-EXAMPLE-01.vk
+$ <P> vaultkit.py info CRED-EXAMPLE-01.vk
 ```
 
 ### Let the human type the secret instead of pasting it into chat
@@ -38,15 +38,15 @@ Two commands keep secret values out of chat transcripts, logs and argv:
 ```console
 # Reusable credential (password, API key, token): the human types it in dialogs,
 # VaultKit seals it straight to a ciphertext file (no plaintext file, never printed)
-$ python3 vaultkit.py capture --id CRED-EXAMPLE-02 -o CRED-EXAMPLE-02.vk \
+$ <P> vaultkit.py capture --id CRED-EXAMPLE-02 -o CRED-EXAMPLE-02.vk \
       --system example-service --kind api_key --ask-username
 
 # One-time value (OTP, SMS/e-mail code, magic link): typed in a dialog,
 # passed to the child process only through an environment variable, never stored
-$ python3 vaultkit.py exec --label "SSH OTP for server X" -- sh -c '... "$VAULTKIT_SECRET" ...'
+$ <P> vaultkit.py exec --label "SSH OTP for server X" -- sh -c '... "$VAULTKIT_SECRET" ...'
 
 # Use a stored credential without reading the plaintext yourself
-$ python3 vaultkit.py exec --label "call example API" --from CRED-EXAMPLE-02.vk \
+$ <P> vaultkit.py exec --label "call example API" --from CRED-EXAMPLE-02.vk \
       --secret-env API_TOKEN --user-env API_USER -- ./call-example.sh
 ```
 
@@ -65,7 +65,7 @@ child command must not print the injected variable; see the security model below
 
 ## Install
 
-Python 3.10+ and `cryptography>=44` are required.
+Python 3.10+ and `cryptography>=44` are required. The full graphical approval UI additionally requires Tcl/Tk 8.6+ (a previously validated Tk 9 runtime is preferred). Select a specific interpreter, not PATH `python3`, and run `"<validated-python>" vaultkit.py runtime-check` after verifying SHA256SUMS. Exit 0 / `full_gui_eligible:true` means version eligibility only (no window is opened); it does not establish graphical login, screen layout or glyph rendering. Use the same interpreter for the actual operation. A device administrator may promote a stable local runtime alias only after actual GUI validation, e.g. `$HOME/.shuangku/vaultkit-runtime/current/venv/bin/python` (Mac), or `$HOME/.shuangku/vaultkit-runtime/current/venv/Scripts/python.exe` (Windows); if the alias does not exist, use the exact previously validated interpreter, never a guessed system Python. On macOS `/usr/bin/python3` may be Python 3.9 with Tk 8.5, which is refused before a misleading blank window appears. An unavailable Tk still has the existing short-command Mac fallback; an obsolete Tk is explicitly refused, never silently downgraded. If a deliberate AppleScript fallback is necessary, its existing preview/reveal restrictions still apply.
 
 ```bash
 # Offline (wheels for macOS arm64 and Windows amd64 are in this repository)
@@ -82,14 +82,14 @@ Windows notes: ciphertext files are written as LF-only bytes, byte-identical to 
 ## Usage
 
 ```text
-python3 vaultkit.py seal   <plaintext-file> -o <ciphertext-file> --id <CRED-ID>
-python3 vaultkit.py unseal <ciphertext-file | ->
-python3 vaultkit.py info   <ciphertext-file | ->
-python3 vaultkit.py capture --id <CRED-ID> -o <ciphertext-file> [--system S] [--kind K] [--ask-username] [--username U] [--url U] [--scope S] [--note N]
+<P> vaultkit.py seal   <plaintext-file> -o <ciphertext-file> --id <CRED-ID>
+<P> vaultkit.py unseal <ciphertext-file | ->
+<P> vaultkit.py info   <ciphertext-file | ->
+<P> vaultkit.py capture --id <CRED-ID> -o <ciphertext-file> [--system S] [--kind K] [--ask-username] [--username U] [--url U] [--scope S] [--note N]
                             [--requester NAME] [--hint TEXT] [--timeout SEC] [--json]
-python3 vaultkit.py exec   --label "<what for>" [--from <ciphertext-file>] [--ask-username] [--secret-env NAME] [--user-env NAME]
+<P> vaultkit.py exec   --label "<what for>" [--from <ciphertext-file>] [--ask-username] [--secret-env NAME] [--user-env NAME]
                             [--requester NAME] [--hint TEXT] [--timeout SEC] -- <command...>
-python3 vaultkit.py version
+<P> vaultkit.py version
 ```
 
 - `seal` prompts for a password twice, derives a key with scrypt, and writes an ASCII ciphertext file (mode 600). It refuses to overwrite an existing file.
@@ -154,7 +154,7 @@ MIT — see [LICENSE](LICENSE).
 
 VaultKit selects the UI language from `LC_ALL`, `LC_MESSAGES`, `LANG`, then the Python platform locale (Chinese locales use Simplified Chinese; otherwise English). If detection is unavailable it safely defaults to English. An operator can explicitly use `--language zh-CN` or `--language en` before or after the subcommand, before the child command's `--`.
 
-例如：`python3 vaultkit.py exec --language zh-CN --label "本次用途" -- <command...>`（只作语法示例）。中文弹窗区分“凭据值”（服务密码/API 密钥/一次性值）与“加密主密码”；录入采用步骤标题、重新输入确认，以及不显示凭据明文的保存摘要。申请方及用途为自行申报，并非认证身份。取消、超时、完整命令无法展示时的拒绝规则保持原状；参数原文及其引号/转义不会翻译。机器可读的 JSON、错误与退出标志、密文格式均保持不变。Tk 的遮罩、剪贴板保护、完整命令展开逻辑保持原有机制，AppleScript 短命令回退的按钮也本地化。
+例如：`<P> vaultkit.py exec --language zh-CN --label "本次用途" -- <command...>`（只作语法示例）。中文弹窗区分“凭据值”（服务密码/API 密钥/一次性值）与“加密主密码”；录入采用步骤标题、重新输入确认，以及不显示凭据明文的保存摘要。申请方及用途为自行申报，并非认证身份。取消、超时、完整命令无法展示时的拒绝规则保持原状；参数原文及其引号/转义不会翻译。机器可读的 JSON、错误与退出标志、密文格式均保持不变。Tk 的遮罩、剪贴板保护、完整命令展开逻辑保持原有机制，AppleScript 短命令回退的按钮也本地化。
 
 The Tk approval dialog requires at least an effective 640×480 display. Both collapsed and expanded layouts are measured before approval is shown; if the available geometry or font scaling would clip the contents or controls, VaultKit refuses with exit 203 rather than displaying an incomplete authorization. Use a larger desktop. Long prompts remain readable using a scrollable read-only view.
 
@@ -163,7 +163,7 @@ Before approval or expanding a command, Tk rechecks the current effective displa
 ### Human-only private view (v1.6.0, not `unseal` stdout)
 
 ```sh
-python3 vaultkit.py reveal /absolute/path/to/credential.vk --language zh-CN
+<P> vaultkit.py reveal /absolute/path/to/credential.vk --language zh-CN
 # `view` is an alias; --remask-seconds 0 disables the optional timer.
 ```
 
