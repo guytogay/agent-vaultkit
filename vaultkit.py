@@ -490,7 +490,7 @@ def _set_window_icon(root, tk):
 
 def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "OK",
                timeout: int = 0, has_entry: bool = True, allow_copy: bool = True,
-               expand_text: str = "", view_value: str | None = None, view_remask_seconds: int = 120):
+               expand_text: str = "", view_value: str | None = None, view_remask_seconds: int = 120, protected_ui: bool = False):
     """Tk dialog: text field with an inline eye icon (click to show/hide), Cancel / OK buttons.
 
     Returns the typed text (or True for a message box) on OK, None on cancel;
@@ -501,6 +501,7 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
     that text (collapsed by default; the window is clamped to the screen height).
     """
     viewing = view_value is not None
+    protected = viewing or protected_ui
     if viewing and (not hidden or not has_entry or allow_copy or expand_text or timeout != 0 or type(view_remask_seconds) is not int or not (view_remask_seconds == 0 or 15 <= view_remask_seconds <= 300)):
         raise VaultKitError('unsafe human-only view configuration')
     _ensure_tcl_env()
@@ -536,22 +537,57 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
             f.configure(size=size)
             return f
 
-        state = {"value": None, "closed": False, "timed_out": False, "layout_error": False}
+        state = {"value": None, "closed": False, "timed_out": False, "layout_error": False,
+                 "callback_error": False, "protected_closed": False}
         timer = {"id": None}
         placed = {"geometry": None, "expanded_req": None}
         ent = None
         view_hide = {"id": None}
 
-        def _clear_view():
+        def _protected_close():
             nonlocal view_value
-            if viewing and ent is not None:
-                try:
-                    ent.config(show="•", state="normal")
-                    ent.delete(0, "end")
+            if state["protected_closed"]:
+                return
+            state["closed"] = True
+            state["protected_closed"] = True
+            failed = False
+            # Hide first; even if one widget operation fails, independently
+            # attempt each remaining cleanup, never report raw exception data.
+            try:root.withdraw()
+            except Exception:
+                failed = True
+                try:root.tk.call("wm","withdraw",root._w)
+                except Exception:pass
+            if ent is not None:
+                for cleanup in (lambda:ent.config(show="•"), lambda:ent.config(state="normal"), lambda:ent.delete(0,"end")):
+                    try:cleanup()
+                    except Exception:failed = True
+            view_value = None
+            for pending in (timer,view_hide):
+                if pending["id"] is not None:
+                    try:root.after_cancel(pending["id"])
+                    except Exception:failed = True
+                    pending["id"] = None
+            try:root.destroy()
+            except Exception:
+                failed = True
+                try:root.tk.call("destroy",root._w)
                 except Exception:
-                    pass
-            if viewing:view_value = None
+                    try:root.quit()
+                    except Exception:pass
+            if failed:
+                state["callback_error"] = True
+                state["value"] = None
 
+        if protected:
+            def _private_callback_failure(_type, _value, _traceback):
+                # Tk's default handler prints exception repr and traceback.
+                # A backend can include a secret in either; do not inspect,
+                # format or propagate them, even after a deliberate copy.
+                state["callback_error"] = True
+                state["value"] = None
+                _protected_close()
+            root.report_callback_exception = _private_callback_failure
 
         def _ok(event=None):
             if state["closed"]:
@@ -569,8 +605,9 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
                     _cancel()
                 return
             state["value"] = True if viewing else (ent.get() if ent is not None else True)
-            _clear_view()
             state["closed"] = True
+            if protected:
+                _protected_close();return
             if timer["id"] is not None:
                 try:
                     root.after_cancel(timer["id"])
@@ -582,7 +619,8 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
             if state["closed"]:
                 return
             state["closed"] = True
-            _clear_view()
+            if protected:
+                _protected_close();return
             if timer["id"] is not None:
                 try:
                     root.after_cancel(timer["id"])
@@ -595,7 +633,8 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
                 return
             state["timed_out"] = True
             state["closed"] = True
-            _clear_view()
+            if protected:
+                _protected_close();return
             root.destroy()
 
         w = min(500, screen_w - 40)
@@ -886,20 +925,26 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
             ent.focus_set()
         root.grab_set()
         root.wait_window(root)
+        if state["callback_error"]:
+            raise VaultKitError("private dialog failed safely; if Copy was used, clipboard/history may retain the value")
         if state["layout_error"]:
             raise VaultKitError("dialog contents cannot fit safely on this display; no approval granted")
         if state["timed_out"]:
             raise DialogTimeout(timeout)
         return state["value"]
     finally:
-        try:
-            if viewing:_clear_view()
-        except Exception:
-            pass
-        try:
-            root.destroy()
-        except Exception:
-            pass
+        cleaned = False
+        if protected:
+            try:
+                _protected_close()
+                cleaned = True
+            except Exception:
+                pass
+        if not cleaned:
+            try:
+                root.destroy()
+            except Exception:
+                pass
 
 
 def _dialog_backend() -> str:
@@ -1150,7 +1195,7 @@ def ask_unlock_decrypt(env: dict, requester: str = "", timeout: int = 0, attempt
     for i in range(attempts):
         prompt = _dlg_body(*head, notice, _ui(f"Enter the master password to unlock {env['cred_id']}.",f"请输入凭据 {env['cred_id']} 的解密主密码（不是服务登录密码）。"))
         if tk_only:
-            pw = _tk_dialog(_ui("VaultKit · Unlock","VaultKit · 解锁凭据"), prompt, hidden=True, timeout=timeout, allow_copy=False, expand_text=expand_text)
+            pw = _tk_dialog(_ui("VaultKit · Unlock","VaultKit · 解锁凭据"), prompt, hidden=True, timeout=timeout, allow_copy=False, expand_text=expand_text, protected_ui=True)
         else:
             pw = dialog_ask(_ui("VaultKit · Unlock","VaultKit · 解锁凭据"), prompt, hidden=True, timeout=timeout, expand_text=expand_text)
         if pw is None:

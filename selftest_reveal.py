@@ -118,4 +118,69 @@ with patch.object(tk,'Tk',Tiny):
     try:v._tk_dialog('synthetic','warning',hidden=True,ok_label='Close',timeout=0,allow_copy=False,view_value=SECRET)
     except v.VaultKitError:ck(True)
     else:ck(False)
+# Real tkinter.CallWrapper adversarial path, not a direct mock of the
+# exception handler. A backend can raise with secret text after unmasking.
+# Use only synthetic values and intercepted clipboard methods in a withdrawn
+# window. Do not inspect or automate the user's actual GUI or clipboard.
+original_draw=v._draw_eye;original_label_config=tk.Label.config;original_delete=tk.Entry.delete
+masked_on_destroy=[]
+class CallbackFault(Hidden):
+    fault='eye';
+    def destroy(self):
+        if not self.dead:
+            ents=[w for w in widgets(self) if isinstance(w,tk.Entry)]
+            if ents:masked_on_destroy.append(ents[0].cget('show'))
+        return super().destroy()
+    def after(self,ms,func=None,*args):
+        if self.fault=='timer' and ms==120000:raise RuntimeError(SECRET)
+        return super().after(ms,func,*args)
+    def wait_window(self,window=None):
+        ent=next(w for w in widgets(self) if isinstance(w,tk.Entry));canvas=next(w for w in widgets(self) if isinstance(w,tk.Canvas));buttons=[w for w in widgets(self) if isinstance(w,tk.Button)]
+        if ent.cget('state')!='readonly':
+            ent.insert(0,MASTER)
+            if self.fault=='master-eye':
+                def bad_draw(cv,masked,*a,**kw):
+                    if not masked:raise RuntimeError(SECRET)
+                    return original_draw(cv,masked,*a,**kw)
+                with patch.object(v,'_draw_eye',bad_draw):tk.CallWrapper(handlers['eye'],None,canvas)()
+            elif self.fault=='master-timeout':
+                timer=next(iter(timers.values()))[1];tk.CallWrapper(timer,None,ent)()
+            else:next(b for b in buttons if b.cget('text') in ('OK','确定')).invoke()
+            return
+        if self.fault=='eye':
+            def bad_draw(cv,masked,*a,**kw):
+                if not masked:raise RuntimeError(SECRET)
+                return original_draw(cv,masked,*a,**kw)
+            with patch.object(v,'_draw_eye',bad_draw):tk.CallWrapper(handlers['eye'],None,canvas)()
+        elif self.fault=='timer':tk.CallWrapper(handlers['eye'],None,canvas)()
+        elif self.fault=='focus':
+            tk.CallWrapper(handlers['eye'],None,canvas)();ck(ent.cget('show')=='')
+            def bad_mask(cv,masked,*a,**kw):
+                if masked:raise RuntimeError(SECRET)
+                return original_draw(cv,masked,*a,**kw)
+            with patch.object(v,'_draw_eye',bad_mask):tk.CallWrapper(handlers['<FocusOut>'],None,ent)()
+        elif self.fault=='copy-status':
+            def bad_status(widget,*a,**kw):
+                if 'text' in kw:raise RuntimeError(SECRET)
+                return original_label_config(widget,*a,**kw)
+            with patch.object(tk.Label,'config',bad_status):next(b for b in buttons if b.cget('text')=='Copy password').invoke()
+        elif self.fault=='cleanup':
+            tk.CallWrapper(handlers['eye'],None,canvas)();ck(ent.cget('show')=='')
+            with patch.object(tk.Entry,'delete',side_effect=RuntimeError(SECRET)):next(b for b in buttons if b.cget('text')=='Close').invoke()
+        else:raise AssertionError('fixture fault')
+        ck(self.dead)
+with tempfile.TemporaryDirectory() as td:
+    p=pathlib.Path(td)/'synthetic.vk';p.write_text(v.encrypt_bytes('CRED-FIXTURE-VIEW',MASTER,json.dumps({'secret':SECRET}).encode()),encoding='utf8')
+    for fault in ('eye','timer','focus','copy-status','cleanup','master-eye','master-timeout'):
+        clipboard.clear();timers.clear();closed.clear();masked_on_destroy.clear();handlers.clear();CallbackFault.fault=fault
+        with patch.dict(os.environ,{},clear=False),patch.object(tk,'Tk',CallbackFault),patch.object(tk.Canvas,'bind',canvas_bind),patch.object(tk.Entry,'bind',entry_bind),contextlib.redirect_stdout(io.StringIO()) as stdout,contextlib.redirect_stderr(io.StringIO()) as stderr:
+            for k in ('SSH_CONNECTION','SSH_CLIENT','SSH_TTY','VAULTKIT_DIALOG_BACKEND'):os.environ.pop(k,None)
+            rc=v.main(['reveal',str(p),'--language','en'])
+        ck(rc==(202 if fault=='master-timeout' else 203) and stdout.getvalue()=='')
+        ck(SECRET not in stderr.getvalue() and MASTER not in stderr.getvalue() and 'Traceback' not in stderr.getvalue() and 'Exception in Tkinter' not in stderr.getvalue())
+        ck(masked_on_destroy and all(x=='•' for x in masked_on_destroy))
+        if fault=='cleanup':ck(closed[-1]==SECRET) # injected delete failure; mask and destroy still occurred; no successful close
+        else:ck(all(x=='' for x in closed))
+        if fault=='copy-status':ck(clipboard==[('clear',None),('append',SECRET)] and 'clipboard/history may retain' in stderr.getvalue())
+        else:ck(not clipboard)
 print('REVEAL CHECKS',n,'PASS (withdrawn synthetic widgets, clipboard intercepted)')
