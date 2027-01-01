@@ -149,3 +149,9 @@ The self-test covers round-trip encryption/decryption, wrong-password rejection,
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+### Dialog language / 弹窗语言
+
+VaultKit selects the UI language from `LC_ALL`, `LC_MESSAGES`, `LANG`, then the Python platform locale (Chinese locales use Simplified Chinese; otherwise English). If detection is unavailable it safely defaults to English. An operator can explicitly use `--language zh-CN` or `--language en` before or after the subcommand, before the child command's `--`.
+
+例如：`python3 vaultkit.py exec --language zh-CN --label "本次用途" -- <command...>`（只作语法示例）。中文弹窗区分“凭据值”（服务密码/API 密钥/一次性值）与“加密主密码”；录入采用步骤标题、重新输入确认，以及不显示凭据明文的保存摘要。申请方及用途为自行申报，并非认证身份。取消、超时、完整命令无法展示时的拒绝规则保持原状；参数原文及其引号/转义不会翻译。机器可读的 JSON、错误与退出标志、密文格式均保持不变。Tk 的遮罩、剪贴板保护、完整命令展开逻辑保持原有机制，AppleScript 短命令回退的按钮也本地化。
