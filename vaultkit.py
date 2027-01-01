@@ -559,12 +559,35 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
             state["closed"] = True
             root.destroy()
 
+        screen_h = root.winfo_screenheight()
+        w = min(500, max(360, root.winfo_screenwidth() - 40))
+        max_h = max(200, screen_h - 80)
         body = tk.Frame(root, bg=bg, padx=20, pady=16)
         body.pack(fill="both", expand=True)
         label_font = _font(13)
-        prompt = _fit_path_lines(prompt, label_font.measure, 446)
-        tk.Label(body, text=prompt, justify="left", anchor="w", bg=bg, fg=fg,
-                 wraplength=450, font=label_font).pack(fill="x")
+        prompt = _fit_path_lines(prompt, label_font.measure, w - 54)
+        label = tk.Label(body, text=prompt, justify="left", anchor="w", bg=bg, fg=fg,
+                         wraplength=w - 50, font=label_font)
+        # Keep the input and approval buttons visible on small displays. A long
+        # prompt is still complete, in a read-only vertically scrollable box.
+        # Reserve room for an expanded command rather than cutting the window.
+        reserve = 340 if expand_text else 150
+        prompt_budget = max(60, max_h - reserve)
+        if label.winfo_reqheight() > prompt_budget:
+            label.destroy()
+            scroll_prompt = tk.Frame(body, bg=bg)
+            scroll_prompt.pack(fill="x")
+            prompt_lines = max(2, (prompt_budget - 16) // max(1, label_font.metrics("linespace")))
+            prompt_text = tk.Text(scroll_prompt, height=prompt_lines, width=1, wrap="word",
+                                  font=label_font, bd=1, relief="solid", bg=bg, fg=fg, padx=5, pady=4)
+            prompt_sb = tk.Scrollbar(scroll_prompt, orient="vertical", command=prompt_text.yview)
+            prompt_text.configure(yscrollcommand=prompt_sb.set)
+            prompt_text.insert("1.0", prompt)
+            prompt_text.configure(state="disabled")
+            prompt_sb.pack(side="right", fill="y")
+            prompt_text.pack(side="left", fill="both", expand=True)
+        else:
+            label.pack(fill="x")
 
         ent = None
         if has_entry:
@@ -647,7 +670,7 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
                                 text=_ui(f"▸ Show full command ({len(expand_text)} chars)", f"▸ 查看完整命令（{len(expand_text)} 字符）"))
             exp_btn.pack(anchor="w", pady=(8, 0))
             exp_holder = tk.Frame(body, bg=bg)
-            exp_txt = tk.Text(exp_holder, height=9, width=46, wrap="word", font=_font(11),
+            exp_txt = tk.Text(exp_holder, height=7, width=1, wrap="word", font=_font(11),
                               bd=1, relief="solid", bg="#ffffff", fg=fg, padx=8, pady=6)
             exp_sb = tk.Scrollbar(exp_holder, orient="vertical", command=exp_txt.yview)
             exp_txt.configure(yscrollcommand=exp_sb.set)
@@ -669,9 +692,6 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
             timer["id"] = root.after(int(timeout) * 1000, _on_timeout)
 
         root.update_idletasks()
-        w = 500
-        screen_h = root.winfo_screenheight()
-        max_h = max(200, screen_h - 80)     # keep the window (and its buttons) on screen
         x = max(0, (root.winfo_screenwidth() - w) // 2)
         y = max(0, (screen_h - max(root.winfo_reqheight(), 140)) // 3)
         root.geometry(f"{w}x{min(max(root.winfo_reqheight(), 140), max_h)}+{x}+{y}")

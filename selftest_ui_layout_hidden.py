@@ -1,0 +1,65 @@
+import tkinter as tk, tkinter.font as tkfont
+from unittest.mock import patch
+import vaultkit as v
+from pathlib import Path
+import tempfile,contextlib,io
+# Capture real dialog text in memory with fake values, never show it.
+prompts=[]
+queue=iter(['fixture-user','synthetic-value','fixture-master','fixture-master'])
+def ask(title,prompt,**kw):
+    prompts.append((title,prompt,dict(kw,has_entry=True,allow_copy=not kw.get('hidden',False))));return next(queue)
+def confirm(title,prompt,**kw):
+    prompts.append((title,prompt,dict(kw,has_entry=False,hidden=False)));return False
+with tempfile.TemporaryDirectory() as td,patch.object(v,'dialog_ask',side_effect=ask),patch.object(v,'dialog_confirm',side_effect=confirm),contextlib.redirect_stderr(io.StringIO()):
+    v.main(['capture','--language','zh-CN','--id','CRED-DEMO-01','-o',str(Path(td)/'demo.vk'),'--ask-username','--system','合成测试服务','--requester','合成测试 Agent','--hint','仅供界面布局检查'])
+with patch.object(v,'dialog_ask',side_effect=lambda title,prompt,**kw:(prompts.append((title,prompt,dict(kw,has_entry=True,allow_copy=False))),None)[1]),contextlib.redirect_stderr(io.StringIO()):
+    v.main(['exec','--language','zh-CN','--label','合成命令预览：布局检验','--requester','合成测试 Agent','--hint','仅供界面布局检查','--','/synthetic/program','a b','a\u202eb','Z'*600,*['参'*32]*20])
+original=tk.Tk;results=[]
+def widgets(w):
+    for c in w.winfo_children():
+        yield c;yield from widgets(c)
+for sw,sh in [(1440,900),(1280,720),(1024,600),(800,600)]:
+    for index,(title,prompt,kwargs) in enumerate(prompts):
+        class Hidden(original):
+            def __init__(self,*a,**kw):
+                super().__init__(*a,**kw); self.withdraw();self.geom=[]
+            def attributes(self,*a,**kw):return None # no topmost
+            def lift(self,*a,**kw):return None
+            def focus_force(self,*a,**kw):return None
+            def grab_set(self,*a,**kw):return None
+            def winfo_screenwidth(self):return sw
+            def winfo_screenheight(self):return sh
+            def geometry(self,spec=None):
+                if spec is not None:self.geom.append(spec)
+                return super().geometry(spec)
+            def wait_window(self,window=None):
+                assert self.state()=='withdrawn'
+                self.update_idletasks()
+                b=[x for x in widgets(self) if isinstance(x,tk.Button)]
+                labels=[x for x in widgets(self) if isinstance(x,tk.Label)]
+                exp=[x for x in b if '查看完整命令' in x.cget('text')]
+                texts=[x for x in widgets(self) if isinstance(x,tk.Text)]
+                prompt_widget=labels[0] if labels else next(x for x in texts if x.get('1.0','end-1c')==prompt)
+                nfont=tkfont.Font(root=self,font=prompt_widget.cget('font'))
+                summary=dict(screen=(sw,sh),index=index,geom=self.geom[-1],request=(self.winfo_reqwidth(),self.winfo_reqheight()),font=nfont.actual(),han=nfont.measure('加密主密码'),buttons=[(x.cget('text'),x.winfo_reqwidth()) for x in b],prompt_label=(prompt_widget.winfo_reqwidth(),prompt_widget.winfo_reqheight()))
+                if exp:
+                    exp[0].invoke();self.update_idletasks()
+                    tx=[x for x in widgets(self) if isinstance(x,tk.Text)]
+                    tx=[x for x in tx if x.get('1.0','end-1c')==kwargs['expand_text']]
+                    assert len(tx)==1 and tx[0].cget('state')=='disabled'
+                    summary['expanded']=dict(geom=self.geom[-1],request=(self.winfo_reqwidth(),self.winfo_reqheight()),text_req=(tx[0].winfo_reqwidth(),tx[0].winfo_reqheight()),scroll=bool(tx[0].cget('yscrollcommand')))
+                results.append(summary)
+                self.destroy()
+        token=v._UI_LANGUAGE.set('zh-CN')
+        try:
+            with patch.object(tk,'Tk',Hidden):v._tk_dialog('DEMO · '+title,prompt,**kwargs)
+        finally:v._UI_LANGUAGE.reset(token)
+import re
+for r in results:
+    for a in (r,r.get('expanded')):
+        if a is None:continue
+        dimensions=tuple(map(int,re.match(r'(\d+)x(\d+)',a['geom']).groups()))
+        assert a['request'][0]<=dimensions[0] and a['request'][1]<=dimensions[1],r
+    assert r['han']>0 and all(w>0 for _,w in r['buttons']),r
+    print(r)
+print('WITHDRAWN LAYOUT CHECKS',len(results),'PASS')
