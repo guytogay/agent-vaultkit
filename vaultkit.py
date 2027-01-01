@@ -6,16 +6,16 @@ Usage:
   that you can store in any text medium; decrypt it later behind a password prompt.
 
 Commands:
-  python3 vaultkit.py seal   <plaintext-file> -o <ciphertext-file> --id <CRED-ID>
-  python3 vaultkit.py unseal <ciphertext-file|-> [--requester NAME] [--timeout SEC]
-  python3 vaultkit.py info   <ciphertext-file|->
-  python3 vaultkit.py capture --id <CRED-ID> -o <ciphertext-file> [--system S] [--kind K]
+  <validated-python> vaultkit.py seal   <plaintext-file> -o <ciphertext-file> --id <CRED-ID>
+  <validated-python> vaultkit.py unseal <ciphertext-file|-> [--requester NAME] [--timeout SEC]
+  <validated-python> vaultkit.py info   <ciphertext-file|->
+  <validated-python> vaultkit.py capture --id <CRED-ID> -o <ciphertext-file> [--system S] [--kind K]
                               [--ask-username] [--username U] [--requester NAME] [--hint TEXT]
                               [--timeout SEC] [--json]
-  python3 vaultkit.py exec   --label "<what for>" [--from <ciphertext-file>] [--ask-username]
+  <validated-python> vaultkit.py exec   --label "<what for>" [--from <ciphertext-file>] [--ask-username]
                               [--secret-env NAME] [--user-env NAME] [--requester NAME] [--hint TEXT]
                               [--timeout SEC] -- <command...>
-  python3 vaultkit.py version
+  <validated-python> vaultkit.py version
 
   capture: a small dialog wizard. It asks for the values first (username if --ask-username,
            then the secret), then the master password (typed twice), then shows a summary
@@ -83,7 +83,7 @@ import sys
 import unicodedata
 from pathlib import Path
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 
 # UI-only language selection; diagnostics, ciphertext and machine output retain
 # their existing protocol. No translations are applied to caller-provided text.
@@ -176,8 +176,8 @@ def _aesgcm():
     except Exception as exc:  # pragma: no cover
         raise VaultKitError(
             "missing dependency 'cryptography'. Install it first:\n"
-            "  python3 -m pip install --no-index --find-links wheels cryptography\n"
-            "or: python3 -m pip install 'cryptography>=44'\n"
+            "  <validated-python> -m pip install --no-index --find-links wheels cryptography\n"
+            "or: <validated-python> -m pip install 'cryptography>=44'\n"
             f"({type(exc).__name__}: {exc})"
         ) from exc
     return AESGCM
@@ -488,6 +488,59 @@ def _set_window_icon(root, tk):
         return None
 
 
+# Python's system stub on macOS can be 3.9 with Tk 8.5. Importing tkinter
+# there succeeds, yet approval text may render blank. Check before Tk() or
+# any sensitive command, not after a human sees a misleading popup.
+MIN_PYTHON = (3, 10)
+MIN_TK = (8, 6)
+
+
+def _version_pair(value):
+    m = re.match(r"^(\d+)\.(\d+)(?:\.|$)", str(value))
+    return tuple(map(int, m.groups())) if m else (0, 0)
+
+
+def _require_python_runtime():
+    if tuple(sys.version_info[:2]) < MIN_PYTHON:
+        raise VaultKitError("unsupported Python runtime; VaultKit requires Python 3.10+. Use the validated Python/Tk interpreter and run runtime-check; no approval window or command was started.")
+
+
+def _require_tk_runtime(tk):
+    if (_version_pair(getattr(tk, "TkVersion", "")) < MIN_TK or
+            _version_pair(getattr(tk, "TclVersion", "")) < MIN_TK):
+        # Deliberately not _TkUnavailable: never silently downgrade an obsolete
+        # Tk approval window to another backend. Explicit safe fallback remains.
+        raise VaultKitError("unsupported Tcl/Tk runtime; full approval UI requires Tcl/Tk 8.6+ (validated Tk 9 preferred). Use the validated interpreter and run runtime-check; no approval window was opened.")
+
+
+def cmd_runtime_check(a):
+    """No display, secret, file or human-input access. Versions are eligibility, not UI proof."""
+    import importlib.metadata
+    result = {"python": ".".join(map(str, sys.version_info[:3])), "executable": sys.executable,
+              "tk": None, "tcl": None, "cryptography": None, "full_gui_eligible": False,
+              "backend_requested": "osascript" if sys.platform == "darwin" and _dialog_backend() == "osascript" else "tk"}
+    python_ok = tuple(sys.version_info[:2]) >= MIN_PYTHON
+    try:
+        import tkinter as tk
+        result.update(tk=str(tk.TkVersion), tcl=str(tk.TclVersion))
+        _require_tk_runtime(tk)
+        tk_ok = True
+    except Exception:
+        tk_ok = False
+    try:
+        result["cryptography"] = importlib.metadata.version("cryptography")
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        crypto_ok = _version_pair(result["cryptography"]) >= (44, 0)
+    except Exception:
+        crypto_ok = False
+    result["full_gui_eligible"] = python_ok and tk_ok and crypto_ok and result["backend_requested"] == "tk"
+    print(json.dumps(result, ensure_ascii=False))
+    if not result["full_gui_eligible"]:
+        _diag(EXIT_ERROR, "runtime-check failed; use an explicit Python 3.10+, Tcl/Tk 8.6+ (validated Tk 9 preferred), cryptography>=44 interpreter; no GUI was opened")
+        return EXIT_ERROR
+    return 0
+
+
 def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "OK",
                timeout: int = 0, has_entry: bool = True, allow_copy: bool = True,
                expand_text: str = "", view_value: str | None = None, view_remask_seconds: int = 120, protected_ui: bool = False):
@@ -500,6 +553,7 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
     expand_text adds a 'Show full command' toggle with a read-only scrollable view of
     that text (collapsed by default; the window is clamped to the screen height).
     """
+    _require_python_runtime()
     viewing = view_value is not None
     protected = viewing or protected_ui
     if viewing and (not hidden or not has_entry or allow_copy or expand_text or timeout != 0 or type(view_remask_seconds) is not int or not (view_remask_seconds == 0 or 15 <= view_remask_seconds <= 300)):
@@ -510,6 +564,7 @@ def _tk_dialog(title: str, prompt: str, hidden: bool = False, ok_label: str = "O
         import tkinter.font as tkfont
     except Exception as exc:
         raise _TkUnavailable(f"no usable GUI (tkinter): {exc}") from exc
+    _require_tk_runtime(tk)
     try:
         root = tk.Tk()
     except Exception as exc:
@@ -1931,6 +1986,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("command", nargs=argparse.REMAINDER, help="command to run, after --")
     p.set_defaults(func=cmd_exec)
 
+    p = sub.add_parser("runtime-check", help="check selected Python/Tcl/Tk/dependency versions without GUI")
+    p.set_defaults(func=cmd_runtime_check)
+
     p = sub.add_parser("version", help="show version")
     p.set_defaults(func=lambda a: (print(f"vaultkit {VERSION}"), 0)[1])
     return ap
@@ -1951,6 +2009,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     token = _UI_LANGUAGE.set(_choose_language(a.language))
     try:
+        if a.func in (cmd_seal, cmd_unseal, cmd_reveal, cmd_capture, cmd_exec):
+            _require_python_runtime()
         return int(a.func(a) or 0)
     except DialogTimeout as exc:
         _diag(EXIT_TIMEOUT, str(exc))
