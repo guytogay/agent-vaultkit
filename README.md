@@ -65,14 +65,14 @@ child command must not print the injected variable; see the security model below
 
 ## Install
 
-Python 3.10+ and `cryptography>=44` are required. The full graphical approval UI additionally requires Tcl/Tk 8.6+ (a previously validated Tk 9 runtime is preferred). Select a specific interpreter, not PATH `python3`, and run `"<validated-python>" vaultkit.py runtime-check` after verifying SHA256SUMS. Exit 0 / `full_gui_eligible:true` means version eligibility only (no window is opened); it does not establish graphical login, screen layout or glyph rendering. Use the same interpreter for the actual operation. A device administrator may promote a stable local runtime alias only after actual GUI validation, e.g. `$HOME/.shuangku/vaultkit-runtime/current/venv/bin/python` (Mac), or `$HOME/.shuangku/vaultkit-runtime/current/venv/Scripts/python.exe` (Windows); if the alias does not exist, use the exact previously validated interpreter, never a guessed system Python. On macOS `/usr/bin/python3` may be Python 3.9 with Tk 8.5, which is refused before a misleading blank window appears. An unavailable Tk still has the existing short-command Mac fallback; an obsolete Tk is explicitly refused, never silently downgraded. If a deliberate AppleScript fallback is necessary, its existing preview/reveal restrictions still apply.
+Python 3.10+ and `cryptography>=44` are required. Since v1.6.1 unsupported approval runtimes fail before any GUI. The full graphical approval UI additionally requires Tcl/Tk 8.6+ (a previously validated Tk 9 runtime is preferred). Select a specific interpreter, not PATH `python3`, and run `"<validated-python>" vaultkit.py runtime-check` after verifying SHA256SUMS. Exit 0 / `full_gui_eligible:true` means version eligibility only (no window is opened); it does not establish graphical login, screen layout or glyph rendering. Use the same interpreter for the actual operation. A device administrator may promote a stable local runtime alias only after actual GUI validation, e.g. `$HOME/.shuangku/vaultkit-runtime/current/venv/bin/python` (Mac), or `$HOME/.shuangku/vaultkit-runtime/current/venv/Scripts/python.exe` (Windows); if the alias does not exist, use the exact previously validated interpreter, never a guessed system Python. On macOS `/usr/bin/python3` may be Python 3.9 with Tk 8.5, which is refused before a misleading blank window appears. An unavailable Tk still has the existing short-command Mac fallback; an obsolete Tk is explicitly refused, never silently downgraded. If a deliberate AppleScript fallback is necessary, its existing preview/reveal restrictions still apply.
 
 ```bash
 # Offline (wheels for macOS arm64 and Windows amd64 are in this repository)
-python3 -m pip install --no-index --find-links wheels cryptography
+"<P>" -m pip install --no-index --find-links wheels cryptography
 
 # Or from PyPI
-python3 -m pip install "cryptography>=44"
+"<P>" -m pip install "cryptography>=44"
 ```
 
 The dialog is drawn with tkinter on every platform (the python.org installer for Windows includes it, e.g. `C:\Python311\python.exe` or the `py` launcher; on macOS a Tk window is used when tkinter can start, otherwise the built-in `osascript` dialog is used as a fallback and needs no tkinter). Linux uses tkinter.
@@ -141,7 +141,7 @@ The base64 payload is a JSON envelope: format version, `cred_id`, creation time,
 ## Testing
 
 ```bash
-python3 selftest.py
+"<P>" selftest.py
 ```
 
 The self-test covers round-trip encryption/decryption, wrong-password rejection, tamper detection, id binding, code-block inputs, CLI behaviour, the dialog wizard (via a fake `osascript` end-to-end on POSIX and an automated Tk toggle test), and runs on Windows as well (the tests feed passwords/values through temporary files there).

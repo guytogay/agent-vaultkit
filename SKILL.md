@@ -19,7 +19,7 @@ description: Use VaultKit to encrypt or decrypt credential records. Use when a t
 5. Do not modify the tool itself. Before running, verify `SHA256SUMS` from this repository.
 6. Without a graphical login session (headless or cloud), do not call `unseal`; ask the user to run it on a machine with a desktop session.
 
-## Required runtime selection (before any human prompt)
+## Required runtime selection (v1.6.1; before any human prompt)
 
 - Select the device's **explicit previously validated interpreter path** `<P>`; never assume PATH `python3`, particularly macOS `/usr/bin/python3` (often Python 3.9/Tk 8.5). Run `<P> <path-to>/vaultkit.py runtime-check` after the SHA256SUMS check. Require exit 0 and `full_gui_eligible:true` for the full Tk UI. It only checks versions without opening a GUI; it is not proof of screen layout or a graphical login session. Reuse this explicit interpreter for the actual command; refresh the check when interpreter/tool version changes.
 - Full GUI requires Python 3.10+, Tcl/Tk 8.6+ and `cryptography>=44` (prefer the device's previously validated Tk 9 runtime). If the check fails, stop before the prompt and identify the correct installed runtime; do not retry a blank dialog. On Mac a deliberately selected, already-supported safe short AppleScript fallback is separate, not a silent substitute for old Tk; complete previews and human-only reveal retain existing fail-closed restrictions.
@@ -127,7 +127,7 @@ VaultKit's own outcomes use the `200`–`204` block. A command may itself exit w
 
 ## If the tool is not available
 
-Clone this repository (or download its files), install the dependency (`python3 -m pip install "cryptography>=44"`, or `--no-index --find-links wheels` if you have the bundled wheels), and run `<P> vaultkit.py runtime-check` first, followed by `<P> vaultkit.py` with the same verified interpreter.
+Clone this repository (or download its files), install the dependency (`"<P>" -m pip install "cryptography>=44"`, or `--no-index --find-links wheels` if you have the bundled wheels), and run `<P> vaultkit.py runtime-check` first, followed by `<P> vaultkit.py` with the same verified interpreter.
 
 ## Dialog language / 弹窗语言
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""VaultKit self-test: python3 selftest.py (requires cryptography)."""
+"""VaultKit self-test: <validated-python> selftest.py (requires cryptography)."""
 import contextlib
 import hashlib
 import io

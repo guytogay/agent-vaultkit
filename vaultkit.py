@@ -6,16 +6,16 @@ Usage:
   that you can store in any text medium; decrypt it later behind a password prompt.
 
 Commands:
-  python3 vaultkit.py seal   <plaintext-file> -o <ciphertext-file> --id <CRED-ID>
-  python3 vaultkit.py unseal <ciphertext-file|-> [--requester NAME] [--timeout SEC]
-  python3 vaultkit.py info   <ciphertext-file|->
-  python3 vaultkit.py capture --id <CRED-ID> -o <ciphertext-file> [--system S] [--kind K]
+  <validated-python> vaultkit.py seal   <plaintext-file> -o <ciphertext-file> --id <CRED-ID>
+  <validated-python> vaultkit.py unseal <ciphertext-file|-> [--requester NAME] [--timeout SEC]
+  <validated-python> vaultkit.py info   <ciphertext-file|->
+  <validated-python> vaultkit.py capture --id <CRED-ID> -o <ciphertext-file> [--system S] [--kind K]
                               [--ask-username] [--username U] [--requester NAME] [--hint TEXT]
                               [--timeout SEC] [--json]
-  python3 vaultkit.py exec   --label "<what for>" [--from <ciphertext-file>] [--ask-username]
+  <validated-python> vaultkit.py exec   --label "<what for>" [--from <ciphertext-file>] [--ask-username]
                               [--secret-env NAME] [--user-env NAME] [--requester NAME] [--hint TEXT]
                               [--timeout SEC] -- <command...>
-  python3 vaultkit.py version
+  <validated-python> vaultkit.py version
 
   capture: a small dialog wizard. It asks for the values first (username if --ask-username,
            then the secret), then the master password (typed twice), then shows a summary
@@ -83,7 +83,7 @@ import sys
 import unicodedata
 from pathlib import Path
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 
 # UI-only language selection; diagnostics, ciphertext and machine output retain
 # their existing protocol. No translations are applied to caller-provided text.
@@ -176,8 +176,8 @@ def _aesgcm():
     except Exception as exc:  # pragma: no cover
         raise VaultKitError(
             "missing dependency 'cryptography'. Install it first:\n"
-            "  python3 -m pip install --no-index --find-links wheels cryptography\n"
-            "or: python3 -m pip install 'cryptography>=44'\n"
+            "  <validated-python> -m pip install --no-index --find-links wheels cryptography\n"
+            "or: <validated-python> -m pip install 'cryptography>=44'\n"
             f"({type(exc).__name__}: {exc})"
         ) from exc
     return AESGCM
